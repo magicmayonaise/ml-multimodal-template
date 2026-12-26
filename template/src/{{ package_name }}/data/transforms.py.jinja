@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: {{ license }}
+"""Transforms on feature tensors and batches."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+import torch
+from torch import Tensor
+
+
+def standardize(x: Tensor, eps: float = 1e-6) -> Tensor:
+    """Scale the last dimension to zero mean and unit variance."""
+    return (x - x.mean(-1, keepdim=True)) / x.std(-1, keepdim=True, correction=0).clamp_min(eps)
+
+
+def drop_modalities(
+    masks: Mapping[str, Tensor], prob: float, generator: torch.Generator | None = None
+) -> dict[str, Tensor]:
+    """Randomly hide present modalities, but never the last one of a sample."""
+    names = list(masks)
+    present = torch.stack([masks[name] for name in names], dim=1)
+    noise = torch.rand(present.shape, generator=generator).to(present.device)
+    kept = present & (noise >= prob)
+    # If every modality was dropped, restore the present one with the highest draw.
+    best = noise.masked_fill(~present, -1.0).argmax(dim=1, keepdim=True)
+    rescued = torch.zeros_like(present).scatter(1, best, True) & present
+    kept = torch.where(kept.any(dim=1, keepdim=True), kept, rescued)
+    return {name: kept[:, column] for column, name in enumerate(names)}

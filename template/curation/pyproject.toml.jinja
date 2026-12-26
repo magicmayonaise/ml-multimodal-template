@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: {{ license }}
+# A standalone uv project. Keep it out of any [tool.uv.workspace]: its Linux-only
+# dependencies would otherwise break `uv sync` for the training project on macOS.
+[project]
+name = "{{ project_slug }}-curation"
+version = "0.1.0"
+description = "Offline data curation for {{ project_slug }}."
+requires-python = ">={{ '3.12' if python_version == '3.13' else python_version }},<3.13"
+license = "{{ license }}"
+dependencies = ["omegaconf>=2.3", "pandas>=2.2", "pyarrow>=17"]
+
+# NeMo Curator runs on Linux only, so these extras install nothing on macOS or Windows.
+[project.optional-dependencies]
+cpu = [
+  "nemo-curator[image-cpu,text-cpu]>=1.4; sys_platform == 'linux'",
+  "torch>=2.5; sys_platform == 'linux'",
+]
+# NVIDIA's text-cuda12 extra also needs a vLLM build that is not on PyPI.
+# Use NVIDIA's NeMo Curator container for that.
+cuda = ["nemo-curator[deduplication-cuda12]>=1.4; sys_platform == 'linux'"]
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.uv]
+package = false
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux'" }]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["pipelines"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py{{ '312' if python_version == '3.13' else python_version | replace('.', '') }}"
+src = ["pipelines"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]

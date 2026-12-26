@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: {{ license }}
+"""Model shapes, missing modalities, losses, diagnostics and export."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from conftest import DIMS, NUM_CLASSES
+
+from {{ package_name }}.data.collators import Batch
+from {{ package_name }}.data.transforms import standardize
+from {{ package_name }}.eval.diagnostics import (
+    effective_rank,
+    embedding_std,
+    mean_pairwise_cosine,
+)
+from {{ package_name }}.eval.export import export_embeddings{% if include_edge_deploy %}, export_onnx{% endif %}
+from {{ package_name }}.models.encoders.base import Encoder, MLPEncoder
+from {{ package_name }}.models.system import MultimodalSystem
+from {{ package_name }}.training.losses import alignment_loss, multimodal_loss
+
+pytestmark = pytest.mark.unit
+ModelFactory = Callable[..., MultimodalSystem]
+
+
+def hide(batch: Batch, *names: str, fill: float = 0.0) -> Batch:
+    return replace(
+        batch,
+        inputs={k: torch.full_like(v, fill) if k in names else v for k, v in batch.inputs.items()},
+        masks={k: torch.zeros_like(v) if k in names else v for k, v in batch.masks.items()},
+    )
+
+
+@pytest.mark.parametrize("fusion", ["mean", "gated"])
+@pytest.mark.parametrize("hidden", [(), ("image",), ("text",), ("image", "text")])
+def test_forward_shapes(
+    make_model: ModelFactory, micro_batch: Batch, fusion: str, hidden: tuple[str, ...]
+) -> None:
+    batch = hide(micro_batch, *hidden)
+    output = make_model(fusion)(batch.inputs, batch.masks)
+    assert output.logits.shape == (8, NUM_CLASSES)
+    assert output.embedding.shape == (8, 32)
+    assert output.modality_embeddings.shape == (8, len(DIMS), 32)
+    assert all(tensor.isfinite().all() for tensor in output)
+    if len(hidden) == len(DIMS):
+        assert not output.embedding.any()
+
+
+@pytest.mark.parametrize("fusion", ["mean", "gated"])
+def test_missing_modality_content_is_ignored(
+    make_model: ModelFactory, micro_batch: Batch, fusion: str
+) -> None:
+    model = make_model(fusion)
+    zeros, garbage = hide(micro_batch, "image"), hide(micro_batch, "image", fill=float("nan"))
+    expected = model(zeros.inputs, zeros.masks).logits
+    actual = model(garbage.inputs, garbage.masks).logits
+    assert torch.equal(actual, expected)
+    actual.sum().backward()
+    assert all(p.grad is None or p.grad.isfinite().all() for p in model.parameters())
+
+
+def test_one_present_modality_passes_through(make_model: ModelFactory, micro_batch: Batch) -> None:
+    batch = hide(micro_batch, "text")
+    output = make_model()(batch.inputs, batch.masks)
+    assert torch.allclose(output.embedding, output.modality_embeddings[:, 0])
+
+
+def test_encoder_satisfies_the_protocol() -> None:
+    assert isinstance(MLPEncoder(4, 8, 2), Encoder)
+
+
+def test_alignment_loss_prefers_matching_pairs() -> None:
+    a = torch.eye(6)
+    present = torch.ones(6, dtype=torch.bool)
+    assert alignment_loss(a, a, present) < alignment_loss(a, a.roll(1, 0), present)
+    assert alignment_loss(a, a, torch.arange(6) < 1) == 0
+
+
+def test_loss_backward_reaches_every_parameter(
+    make_model: ModelFactory, micro_batch: Batch
+) -> None:
+    model = make_model()
+    output = model(micro_batch.inputs, micro_batch.masks)
+    mask = torch.stack(list(micro_batch.masks.values()), dim=1)
+    loss = multimodal_loss(
+        output.logits, micro_batch.targets, output.modality_embeddings, mask, alignment_weight=0.5
+    )
+    loss.backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
+
+
+def test_standardize() -> None:
+    x = standardize(torch.randn(5, 64) * 9 + 4)
+    assert torch.allclose(x.mean(-1), torch.zeros(5), atol=1e-5)
+    assert torch.allclose(x.std(-1, correction=0), torch.ones(5), atol=1e-5)
+    assert not standardize(torch.full((2, 4), 3.0)).any()
+
+
+def test_diagnostics_detect_collapse() -> None:
+    healthy = torch.randn(512, 16)
+    collapsed = torch.ones(512, 16)
+    assert effective_rank(healthy) > 15
+    assert effective_rank(collapsed) == pytest.approx(1, abs=1e-4)
+    assert effective_rank(torch.zeros(4, 4)) == 0
+    assert effective_rank(torch.eye(8)) == pytest.approx(8)
+    assert embedding_std(healthy) == pytest.approx(1, abs=0.05)
+    assert embedding_std(collapsed) == 0
+    assert mean_pairwise_cosine(healthy) == pytest.approx(0, abs=0.01)
+    assert mean_pairwise_cosine(collapsed) == pytest.approx(1)
+    with pytest.raises(ValueError, match="at least two"):
+        embedding_std(torch.ones(1, 4))
+
+
+def test_export_embeddings(make_model: ModelFactory, micro_batch: Batch, tmp_path: Path) -> None:
+    model = make_model().train()
+    assert export_embeddings(model, [micro_batch, micro_batch], tmp_path / "x.npz") == 16
+    assert model.training
+    with np.load(tmp_path / "x.npz") as saved:
+        assert saved["embeddings"].shape == (16, 32)
+        assert saved["sample_ids"].tolist() == micro_batch.sample_ids * 2
+{%- if include_edge_deploy %}
+
+
+def test_export_onnx_matches_pytorch(
+    make_model: ModelFactory, micro_batch: Batch, tmp_path: Path
+) -> None:
+    pytest.importorskip("onnxscript", reason="install with: uv sync --extra cpu --extra edge")
+    onnxruntime = pytest.importorskip("onnxruntime")
+    model = make_model().eval()
+    batch = hide(micro_batch, "text")
+    export_onnx(model, batch, tmp_path / "model.onnx")
+    session = onnxruntime.InferenceSession(tmp_path / "model.onnx")
+    feeds = {name: value.numpy() for name, value in batch.inputs.items()}
+    feeds |= {f"{name}_mask": value.numpy() for name, value in batch.masks.items()}
+    (logits,) = session.run(["logits"], feeds)
+    expected = model(batch.inputs, batch.masks).logits.detach().numpy()
+    np.testing.assert_allclose(logits, expected, atol=1e-5)
+{%- endif %}

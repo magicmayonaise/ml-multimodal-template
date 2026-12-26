@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: {{ license }}
+name: multimodal_v1
+version: "1"
+
+# local: the built-in synthetic stages. ray: your NeMo Curator stages (see pipelines/run.py).
+engine: local
+
+# Used only by the ray engine.
+ray:
+  num_cpus: 8
+  num_gpus: 0
+  object_store_memory_gb: 8
+
+source:
+  num_records: 256
+  num_classes: 4
+  seed: 0
+
+modality_dims:
+  image: 32
+  text: 16
+
+splits:
+  train: 0.8
+  val: 0.1
+  test: 0.1
+
+shard_size: 64
+
+output:
+  data_root: ../data/curated
+  manifest_dir: ../data/manifests
+  report_dir: ../reports/curation

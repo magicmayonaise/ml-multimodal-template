@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: {{ license }}
+"""Compare two prediction files with a paired bootstrap test.
+
+Both files hold one record per sample (JSONL or Parquet): `sample_id` plus one numeric
+column per metric, where higher is better. Training writes such a file for every run.
+
+python scripts/evaluate.py \
+    --baseline-preds runs/A/predictions.jsonl --candidate-preds runs/B/predictions.jsonl
+"""
+
+import argparse
+import io
+import json
+import sys
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from numbers import Real
+from pathlib import Path
+from typing import Any
+
+import pyarrow.parquet as pq
+
+from {{ package_name }}.eval.metrics import (
+    BootstrapResult,
+    align_paired_scores,
+    paired_bootstrap_test,
+)
+
+
+def load_records(path: Path) -> list[dict[str, Any]]:
+    """Read a JSONL or Parquet prediction file."""
+    if path.suffix == ".parquet":
+        records = pq.read_table(path).to_pylist()
+    elif path.suffix == ".jsonl":
+        lines = path.read_text(encoding="utf-8").splitlines()
+        records = [json.loads(line) for line in lines if line.strip()]
+    else:
+        raise ValueError(f"{path}: expected a .jsonl or .parquet file")
+    if not records:
+        raise ValueError(f"{path} has no records")
+    return records
+
+
+def metric_columns(records: Sequence[dict[str, Any]]) -> list[str]:
+    """Return the numeric columns, in the order of the first record."""
+    first = records[0]
+    return [name for name in first if name != "sample_id" and isinstance(first[name], Real)]
+
+
+def render_report(
+    results: Sequence[BootstrapResult], baseline: Path, candidate: Path, created_at: str
+) -> str:
+    """Format the results as a Markdown ablation table."""
+    first = results[0]
+    level = f"{100 * (1 - first.alpha):g}%"
+    lines = [
+        "# Paired bootstrap report",
+        "",
+        f"- Baseline: `{baseline.as_posix()}`",
+        f"- Candidate: `{candidate.as_posix()}`",
+        f"- Samples: {first.n_samples}",
+        f"- Test: {first.alternative}, alpha {first.alpha:g}, "
+        f"{first.n_resamples} resamples, seed {first.seed}",
+        f"- Created: {created_at}",
+        "",
+        f"| Metric | Baseline | Candidate | Observed Δ | {level} CI | p-value | Significant |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    lines += [
+        f"| {r.metric_name} | {r.baseline_mean:.4f} | {r.candidate_mean:.4f} "
+        f"| {r.observed_delta:+.4f} | [{r.ci_low:+.4f}, {r.ci_high:+.4f}] "
+        f"| {r.p_value:.4g} | {'yes' if r.is_significant else 'no'} |"
+        for r in results
+    ]
+    notes = sorted({r.warning for r in results if r.warning})
+    if len(results) > 1:
+        notes.append(f"p-values are not corrected for testing {len(results)} metrics")
+    if notes:
+        lines += ["", *(f"> **Note:** {note}." for note in notes)]
+    return "\n".join(lines) + "\n"
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Paired bootstrap test on two prediction files.")
+    parser.add_argument("--baseline-preds", type=Path, required=True)
+    parser.add_argument("--candidate-preds", type=Path, required=True)
+    parser.add_argument("--n-resamples", type=int, default=10_000)
+    parser.add_argument("--alpha", type=float, default=0.05)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--alternative", choices=["two-sided", "greater"], default="two-sided")
+    parser.add_argument("--out-report", type=Path, help="default: reports/eval/<timestamp>.md")
+    return parser.parse_args(argv)
+
+
+def main() -> None:
+    # Windows consoles may not use UTF-8, and the table contains a delta sign.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
+    args = parse_args()
+    now = datetime.now(UTC)
+    baseline = load_records(args.baseline_preds)
+    candidate = load_records(args.candidate_preds)
+    metrics = metric_columns(baseline)
+    if not metrics or set(metrics) != set(metric_columns(candidate)):
+        raise ValueError(
+            "both files need the same numeric columns: "
+            f"baseline has {metrics}, candidate has {metric_columns(candidate)}"
+        )
+
+    results: list[BootstrapResult] = []
+    for name in metrics:
+        scores = align_paired_scores(baseline, candidate, score_key=name)
+        results.append(
+            paired_bootstrap_test(
+                *scores,
+                metric_name=name,
+                n_resamples=args.n_resamples,
+                alpha=args.alpha,
+                seed=args.seed,
+                alternative=args.alternative,
+            )
+        )
+
+    out = args.out_report or Path("reports/eval") / f"bootstrap_{now:%Y%m%d-%H%M%S}.md"
+    report = render_report(results, args.baseline_preds, args.candidate_preds, now.isoformat())
+    summary = {
+        "created_at": now.isoformat(),
+        "baseline": args.baseline_preds.as_posix(),
+        "candidate": args.candidate_preds.as_posix(),
+        "results": [result.model_dump() for result in results],
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(report, encoding="utf-8", newline="\n")
+    out.with_suffix(".json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    print(report)
+    print(f"Wrote {out} and {out.with_suffix('.json')}")
+
+
+if __name__ == "__main__":
+    main()

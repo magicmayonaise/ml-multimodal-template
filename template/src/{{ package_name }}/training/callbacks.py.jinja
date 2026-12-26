@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: {{ license }}
+"""Run logging: always local files{% if experiment_tracker == 'wandb' %}, plus Weights & Biases{% elif experiment_tracker == 'mlflow' %}, plus MLflow{% endif %}."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Protocol
+{%- if experiment_tracker == 'wandb' %}
+
+import wandb
+{%- elif experiment_tracker == 'mlflow' %}
+
+import mlflow
+{%- endif %}
+
+
+class Callback(Protocol):
+    """Receives metrics during a run and a summary at the end."""
+
+    def on_step(self, step: int, metrics: Mapping[str, float]) -> None: ...
+
+    def on_end(self, summary: Mapping[str, Any]) -> None: ...
+
+
+class LocalLogger:
+    """Write `metrics.jsonl` during the run and `summary.md` at the end."""
+
+    def __init__(self, run_dir: Path) -> None:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self.metrics_path = run_dir / "metrics.jsonl"
+        self.summary_path = run_dir / "summary.md"
+
+    def on_step(self, step: int, metrics: Mapping[str, float]) -> None:
+        with self.metrics_path.open("a", encoding="utf-8", newline="\n") as file:
+            file.write(json.dumps({"step": step, **metrics}) + "\n")
+
+    def on_end(self, summary: Mapping[str, Any]) -> None:
+        rows = [f"| {key} | {value} |" for key, value in summary.items()]
+        text = "\n".join(["# Run summary", "", "| Name | Value |", "| --- | --- |", *rows])
+        self.summary_path.write_text(text + "\n", encoding="utf-8", newline="\n")
+{%- if experiment_tracker == 'wandb' %}
+
+
+class WandbLogger:
+    """Log to Weights & Biases. The default offline mode needs no account."""
+
+    def __init__(self, project: str, run_dir: Path, config: dict[str, Any], mode: str) -> None:
+        if mode not in ("online", "offline"):
+            raise ValueError(f"tracking.mode must be online or offline, got {mode!r}")
+        self.run = wandb.init(
+            project=project,
+            dir=str(run_dir),
+            config=config,
+            mode="online" if mode == "online" else "offline",
+        )
+
+    def on_step(self, step: int, metrics: Mapping[str, float]) -> None:
+        self.run.log(dict(metrics), step=step)
+
+    def on_end(self, summary: Mapping[str, Any]) -> None:
+        self.run.summary.update(dict(summary))
+        self.run.finish()
+{%- elif experiment_tracker == 'mlflow' %}
+
+
+class MlflowLogger:
+    """Log to MLflow. Set MLFLOW_TRACKING_URI to use a server instead of a local file."""
+
+    def __init__(self, project: str, run_dir: Path, config: dict[str, Any]) -> None:
+        if not mlflow.is_tracking_uri_set():
+            mlflow.set_tracking_uri(f"sqlite:///{(run_dir / 'mlflow.db').resolve().as_posix()}")
+        mlflow.set_experiment(project)
+        mlflow.start_run(run_name=run_dir.name)
+        mlflow.log_dict(config, "config.json")
+
+    def on_step(self, step: int, metrics: Mapping[str, float]) -> None:
+        mlflow.log_metrics(dict(metrics), step=step)
+
+    def on_end(self, summary: Mapping[str, Any]) -> None:
+        mlflow.log_dict(dict(summary), "summary.json")
+        mlflow.end_run()
+{%- endif %}
+
+
+def build_callbacks(
+    tracking: Mapping[str, Any], run_dir: Path, config: dict[str, Any]
+) -> list[Callback]:
+    """Create the local logger and, if enabled, the configured tracker."""
+    callbacks: list[Callback] = [LocalLogger(run_dir)]
+    backend = tracking["backend"]
+    if not tracking["enabled"] or backend == "local":
+        return callbacks
+{%- if experiment_tracker == 'wandb' %}
+    if backend == "wandb":
+        callbacks.append(WandbLogger(tracking["project"], run_dir, config, tracking["mode"]))
+        return callbacks
+{%- elif experiment_tracker == 'mlflow' %}
+    if backend == "mlflow":
+        callbacks.append(MlflowLogger(tracking["project"], run_dir, config))
+        return callbacks
+{%- endif %}
+    raise ValueError(f"tracking backend {backend!r} is not part of this project")

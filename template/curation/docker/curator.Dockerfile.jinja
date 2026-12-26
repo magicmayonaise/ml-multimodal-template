@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: {{ license }}
+# Image for audio and video curation on Ray workers: FFmpeg, uv and this project.
+#
+#   docker build -f curation/docker/curator.Dockerfile -t {{ project_slug }}-curation curation
+#   docker run --rm -v "$PWD:/work" {{ project_slug }}-curation
+FROM ghcr.io/astral-sh/uv:0.12-python{{ '3.12' if python_version == '3.13' else python_version }}-trixie-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+# Keep the environment outside /work, which is mounted from the host.
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_LINK_MODE=copy
+
+# `cpu`, `cuda`, or empty for the local engine only.
+ARG EXTRA=cpu
+WORKDIR /build
+COPY pyproject.toml .python-version ./
+RUN uv sync --no-dev ${EXTRA:+--extra "$EXTRA"}
+
+ENV PATH="/opt/venv/bin:$PATH"
+WORKDIR /work/curation
+CMD ["python", "pipelines/run.py"]

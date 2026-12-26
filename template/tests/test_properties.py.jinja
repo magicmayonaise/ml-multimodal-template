@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: {{ license }}
+"""Property-based tests."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+from conftest import DIMS
+from hypothesis import given
+from hypothesis import strategies as st
+
+from {{ package_name }}.data.collators import (
+    collate_multimodal,
+    pad_sequences,
+    sample_context_target_masks,
+)
+from {{ package_name }}.data.datasets import SyntheticMultimodalDataset
+from {{ package_name }}.data.transforms import drop_modalities
+from {{ package_name }}.eval.metrics import (
+    MIN_BOOTSTRAP_SAMPLES,
+    align_paired_scores,
+    corpus_bleu,
+    paired_bootstrap_test,
+    rouge_l_f1,
+    token_f1,
+)
+
+pytestmark = pytest.mark.unit
+
+seeds = st.integers(0, 2**31 - 1)
+score = st.floats(-1e3, 1e3, allow_nan=False)
+score_pairs = st.lists(st.tuples(score, score), min_size=1, max_size=60)
+text = st.lists(st.sampled_from(["red", "blue", "cat", "dog", "sat"]), max_size=8).map(" ".join)
+
+
+@given(st.integers(2, 200), st.floats(0.01, 0.5), st.floats(0.01, 0.5), seeds)
+def test_context_and_target_are_disjoint(n: int, context: float, target: float, seed: int) -> None:
+    generator = torch.Generator().manual_seed(seed)
+    context_mask, target_mask = sample_context_target_masks(n, context, target, generator)
+    assert context_mask.shape == target_mask.shape == (n,)
+    assert not (context_mask & target_mask).any()
+    assert context_mask.any()
+    assert target_mask.any()
+
+
+@given(st.integers(1, 20), st.floats(0, 0.95), seeds)
+def test_collator_masks_match_inputs(n: int, missing: float, seed: int) -> None:
+    data = SyntheticMultimodalDataset(n, DIMS, 3, seed=seed, missing_prob=missing)
+    samples = [data[i] for i in range(n)]
+    batch = collate_multimodal(samples, DIMS)
+    for name, dim in DIMS.items():
+        assert batch.inputs[name].shape == (n, dim)
+        assert batch.masks[name].tolist() == [name in s["inputs"] for s in samples]
+        assert not batch.inputs[name][~batch.masks[name]].any()
+    assert torch.stack(list(batch.masks.values())).any(dim=0).all()
+
+
+@given(st.lists(st.integers(0, 12), min_size=1, max_size=10))
+def test_padding_mask_counts_real_positions(lengths: list[int]) -> None:
+    padded, mask = pad_sequences([torch.ones(length, 3) for length in lengths])
+    assert padded.shape == (len(lengths), max(lengths), 3)
+    assert mask.sum(dim=1).tolist() == lengths
+    assert torch.equal(padded.bool().all(dim=-1), mask)
+
+
+@given(st.integers(1, 30), st.floats(0, 1), seeds)
+def test_modality_dropout_keeps_one_present_modality(n: int, prob: float, seed: int) -> None:
+    generator = torch.Generator().manual_seed(seed)
+    masks = {name: torch.rand(n, generator=generator) > 0.4 for name in ("image", "text", "audio")}
+    before = torch.stack(list(masks.values()))
+    after = torch.stack(list(drop_modalities(masks, prob, generator).values()))
+    assert not (after & ~before).any()
+    assert torch.equal(after.any(dim=0), before.any(dim=0))
+
+
+@given(score_pairs, st.sampled_from(["two-sided", "greater"]), seeds)
+def test_bootstrap_invariants(
+    pairs: list[tuple[float, float]], alternative: str, seed: int
+) -> None:
+    baseline, candidate = np.array(pairs).T
+    options = {"n_resamples": 200, "seed": seed, "alternative": alternative}
+    result = paired_bootstrap_test(baseline, candidate, **options)
+    assert 0 < result.p_value <= 1
+    assert result.ci_low <= result.ci_high
+    assert result == paired_bootstrap_test(baseline, candidate, **options)
+    if len(pairs) < MIN_BOOTSTRAP_SAMPLES:
+        assert result.warning
+        assert not result.is_significant
+    else:
+        assert result.warning is None
+        assert result.is_significant == (result.p_value < result.alpha)
+
+
+@given(score_pairs)
+def test_two_sided_test_is_symmetric(pairs: list[tuple[float, float]]) -> None:
+    a, b = np.array(pairs).T
+    forward = paired_bootstrap_test(a, b, n_resamples=200)
+    backward = paired_bootstrap_test(b, a, n_resamples=200)
+    assert forward.observed_delta == -backward.observed_delta
+    assert forward.p_value == backward.p_value
+
+
+@given(st.lists(score, min_size=1, max_size=40))
+def test_identical_scores_are_never_significant(scores: list[float]) -> None:
+    result = paired_bootstrap_test(scores, scores, n_resamples=100)
+    assert result.observed_delta == 0
+    assert result.p_value == 1
+    assert not result.is_significant
+
+
+@given(st.dictionaries(st.text(min_size=1), st.tuples(score, score), min_size=1), st.randoms())
+def test_alignment_ignores_record_order(rows: dict[str, tuple[float, float]], rng: object) -> None:
+    baseline = [{"sample_id": key, "score": pair[0]} for key, pair in rows.items()]
+    candidate = [{"sample_id": key, "score": pair[1]} for key, pair in rows.items()]
+    rng.shuffle(candidate)
+    aligned = align_paired_scores(baseline, candidate)
+    assert sorted(zip(*(a.tolist() for a in aligned), strict=True)) == sorted(rows.values())
+
+
+@given(st.lists(st.tuples(text, text), min_size=1, max_size=6))
+def test_text_metrics_stay_between_zero_and_one(pairs: list[tuple[str, str]]) -> None:
+    predictions, references = [p for p, _ in pairs], [r for _, r in pairs]
+    for value in (
+        token_f1(predictions, references),
+        rouge_l_f1(predictions, references),
+        corpus_bleu(predictions, [[r] for r in references]),
+    ):
+        assert 0 <= value <= 1 + 1e-12
+    assert token_f1(references, references) == rouge_l_f1(references, references) == 1

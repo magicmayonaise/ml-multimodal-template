@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: {{ license }}
+# Curated shards, described by a committed manifest.
+kind: shards
+manifest: ${storage.manifest_dir}/multimodal_v1.json
+root: ${storage.data_root}
+num_classes: 4
+modality_dims:
+  image: 32
+  text: 16

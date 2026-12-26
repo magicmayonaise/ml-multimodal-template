@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: {{ license }}
+"""Seeded runs repeat bit for bit on the CPU, and provenance is recorded."""
+
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from conftest import DIMS, NUM_CLASSES
+from torch import Tensor
+
+from {{ package_name }}.data.collators import build_loader
+from {{ package_name }}.data.datasets import SyntheticMultimodalDataset
+from {{ package_name }}.data.manifests import compute_sha256
+from {{ package_name }}.models.system import MultimodalSystem
+from {{ package_name }}.training.loop import TrainConfig, train
+from {{ package_name }}.utils.reproducibility import (
+    capture_provenance,
+    seed_everything,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def run(seed: int) -> tuple[list[float], dict[str, Tensor]]:
+    seed_everything(seed)
+    data = SyntheticMultimodalDataset(32, DIMS, NUM_CLASSES, seed=seed, missing_prob=0.3)
+    model = MultimodalSystem(DIMS, NUM_CLASSES)
+    loader = build_loader(data, DIMS, batch_size=8, seed=seed, shuffle=True)
+    config = TrainConfig(
+        max_steps=3, grad_accum_steps=2, modality_dropout=0.3, alignment_weight=0.1, seed=seed
+    )
+    return train(model, loader, config), model.state_dict()
+
+
+def test_same_seed_gives_identical_weights_and_losses() -> None:
+    first_losses, first_weights = run(seed=7)
+    second_losses, second_weights = run(seed=7)
+    assert torch.equal(torch.tensor(first_losses), torch.tensor(second_losses))
+    assert first_weights.keys() == second_weights.keys()
+    for name, weight in first_weights.items():
+        assert torch.equal(weight, second_weights[name]), name
+
+
+def test_different_seeds_give_different_weights() -> None:
+    _, first = run(seed=7)
+    _, second = run(seed=8)
+    assert any(not torch.equal(first[name], second[name]) for name in first)
+
+
+def test_seed_everything_covers_every_generator() -> None:
+    def draw() -> tuple[float, float, float]:
+        return random.random(), float(np.random.rand()), float(torch.rand(()))
+
+    seed_everything(3)
+    first = draw()
+    seed_everything(3)
+    assert draw() == first
+    assert torch.are_deterministic_algorithms_enabled()
+    seed_everything(3, deterministic=False)
+    assert not torch.are_deterministic_algorithms_enabled()
+
+
+def test_provenance_works_outside_a_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pyproject.toml").touch()
+    (tmp_path / "uv.lock").write_text("lock")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+
+    out = tmp_path / "runs" / "provenance.json"
+    record = capture_provenance({"lr": 0.1, "out": Path("x")}, manifest, out)
+    assert json.loads(out.read_text()) == record
+    assert record["git"] == {"commit": None, "dirty": None}
+    assert record["manifest"]["sha256"] == compute_sha256(manifest)
+    assert record["uv_lock_sha256"] == compute_sha256(tmp_path / "uv.lock")
+    assert record["environment"]["cublas_workspace_config"] == ":4096:8"
+
+    changed = capture_provenance({"lr": 0.2, "out": Path("x")}, None, out)
+    assert changed["config_sha256"] != record["config_sha256"]
+    assert changed["manifest"] == {"path": None, "sha256": None}

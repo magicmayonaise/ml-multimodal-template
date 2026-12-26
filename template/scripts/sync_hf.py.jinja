@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: {{ license }}
+"""Copy curated shards and their manifest to or from the Hugging Face Hub.
+
+python scripts/sync_hf.py push multimodal_v1 --repo-id me/my-data --dry-run
+python scripts/sync_hf.py pull multimodal_v1 --repo-id me/my-data --revision <commit>
+
+Log in first with `hf auth login`. Defaults come from configs/storage/hf_hub.yaml.
+"""
+
+import argparse
+from collections.abc import Sequence
+from pathlib import Path
+
+from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
+from omegaconf import OmegaConf
+
+from {{ package_name }}.contracts import DatasetManifest
+from {{ package_name }}.data.manifests import verify_manifest_checksums
+
+CONFIG = Path(__file__).resolve().parents[1] / "configs" / "storage" / "hf_hub.yaml"
+
+
+def push(
+    name: str, repo_id: str, data_root: Path, manifest_dir: Path, private: bool, dry_run: bool
+) -> None:
+    """Verify the local shards, then upload them and the manifest in one commit."""
+    manifest_path = manifest_dir / f"{name}.json"
+    manifest = DatasetManifest.load(manifest_path)
+    verify_manifest_checksums(manifest, data_root)
+    uploads = {f"data/{shard.path}": data_root / shard.path for shard in manifest.shards}
+    uploads[f"manifests/{name}.json"] = manifest_path
+    for target in uploads:
+        print(f"{'would upload' if dry_run else 'uploading'} {target}")
+    if dry_run:
+        return
+    api = HfApi()
+    api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True)
+    commit = api.create_commit(
+        repo_id,
+        [CommitOperationAdd(target, str(source)) for target, source in uploads.items()],
+        commit_message=f"Add {manifest.name} {manifest.version}",
+        repo_type="dataset",
+    )
+    print(f"pushed revision {commit.oid}")
+
+
+def pull(name: str, repo_id: str, revision: str, data_root: Path, manifest_dir: Path) -> None:
+    """Download the shards that a manifest lists, then verify their checksums."""
+
+    def download(filename: str) -> Path:
+        return Path(hf_hub_download(repo_id, filename, repo_type="dataset", revision=revision))
+
+    manifest = DatasetManifest.load(download(f"manifests/{name}.json"))
+    for shard in manifest.shards:
+        target = data_root / shard.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(download(f"data/{shard.path}").read_bytes())
+    verify_manifest_checksums(manifest, data_root)
+    manifest.save(manifest_dir / f"{name}.json")
+    print(f"pulled and verified {len(manifest.shards)} shard(s)")
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    defaults = OmegaConf.load(CONFIG)
+    parser = argparse.ArgumentParser(description="Sync curated data with the Hugging Face Hub.")
+    parser.add_argument("action", choices=["push", "pull"])
+    parser.add_argument("name", help="manifest name without .json, such as multimodal_v1")
+    parser.add_argument("--repo-id", default=defaults.repo_id)
+    parser.add_argument("--revision", default=defaults.revision, help="pull only")
+    parser.add_argument("--dry-run", action="store_true", help="push only: list, do not upload")
+    args = parser.parse_args(argv)
+    if not args.repo_id:
+        parser.error("set repo_id in configs/storage/hf_hub.yaml or pass --repo-id")
+    data_root, manifest_dir = Path(defaults.data_root), Path(defaults.manifest_dir)
+    if args.action == "push":
+        push(args.name, args.repo_id, data_root, manifest_dir, defaults.private, args.dry_run)
+    else:
+        pull(args.name, args.repo_id, args.revision, data_root, manifest_dir)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MIT
+[project]
+name = "ml-multimodal-template"
+version = "0.1.0"
+description = "Copier template for reproducible multimodal ML, edge AI and portfolio projects."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Dan Landayan" }]
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "copier>=9.18",
+  "pytest>=8.3",
+  "pyyaml>=6.0",
+  "ruff>=0.15",
+  "rust-just>=1.40",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = ["e2e: installs and runs a generated project (slow, needs network)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# Files in template/ are linted after rendering, inside the generated projects.
+extend-exclude = ["template"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]

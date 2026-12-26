@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: {{ license }}
+"""Synthetic data and readers for Parquet and WebDataset shards."""
+
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+from bisect import bisect_right
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from itertools import accumulate
+from pathlib import Path
+from typing import TypedDict
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import torch
+from torch import Tensor
+from torch.utils.data import Dataset
+
+from {{ package_name }}.contracts import DatasetManifest, Split
+from {{ package_name }}.data.manifests import verify_manifest_checksums
+
+
+class Sample(TypedDict):
+    """One example. A modality that is absent from `inputs` is missing."""
+
+    sample_id: str
+    inputs: dict[str, Tensor]
+    target: int
+
+
+class SyntheticMultimodalDataset(Dataset[Sample]):
+    """Noisy class prototypes, so a model can learn from either modality."""
+
+    def __init__(
+        self,
+        num_samples: int,
+        modality_dims: Mapping[str, int],
+        num_classes: int,
+        *,
+        seed: int = 0,
+        split: Split = "train",
+        missing_prob: float = 0.0,
+        noise: float = 0.5,
+    ) -> None:
+        if num_samples < 1:
+            raise ValueError("num_samples must be positive")
+        if not 0.0 <= missing_prob < 1.0:
+            raise ValueError("missing_prob must be in [0, 1)")
+        # Every split shares the prototypes but draws its own samples.
+        shared = torch.Generator().manual_seed(seed)
+        own = torch.Generator().manual_seed(seed + 1 + ("train", "val", "test").index(split))
+        self.split = split
+        self.targets = torch.randint(num_classes, (num_samples,), generator=own)
+        self.features: dict[str, Tensor] = {}
+        for name, dim in modality_dims.items():
+            prototypes = torch.randn(num_classes, dim, generator=shared)
+            jitter = noise * torch.randn(num_samples, dim, generator=own)
+            self.features[name] = prototypes[self.targets] + jitter
+        present = torch.rand(num_samples, len(modality_dims), generator=own) >= missing_prob
+        kept = torch.randint(len(modality_dims), (num_samples,), generator=own)
+        present[torch.arange(num_samples), kept] = True  # keep at least one modality
+        self.present = present
+
+    def __len__(self) -> int:
+        return len(self.targets)
+
+    def __getitem__(self, index: int) -> Sample:
+        inputs = {
+            name: values[index]
+            for column, (name, values) in enumerate(self.features.items())
+            if self.present[index, column]
+        }
+        return Sample(
+            sample_id=f"{self.split}-{index:06d}", inputs=inputs, target=int(self.targets[index])
+        )
+
+
+class ShardDataset(Dataset[Sample]):
+    """Map-style reader for the shards of one split.
+
+    Recently used shards stay decoded in memory. Shuffled access over more than
+    `max_cached_shards` shards re-reads files often, so raise it if memory allows.
+    """
+
+    def __init__(
+        self,
+        manifest: DatasetManifest,
+        root: Path,
+        split: Split,
+        *,
+        max_cached_shards: int = 16,
+    ) -> None:
+        self.shards = [shard for shard in manifest.shards if shard.split == split]
+        if not self.shards:
+            raise ValueError(f"manifest {manifest.name!r} has no {split!r} shards")
+        if max_cached_shards < 1:
+            raise ValueError("max_cached_shards must be positive")
+        verify_manifest_checksums(manifest.model_copy(update={"shards": tuple(self.shards)}), root)
+        self.root = root
+        self.modalities = tuple(manifest.modality_dims)
+        self.ends = list(accumulate(shard.num_samples for shard in self.shards))
+        self.max_cached_shards = max_cached_shards
+        self._cache: OrderedDict[int, list[Sample]] = OrderedDict()
+
+    def __len__(self) -> int:
+        return self.ends[-1]
+
+    def __getitem__(self, index: int) -> Sample:
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        number = bisect_right(self.ends, index)
+        start = self.ends[number - 1] if number else 0
+        return self._load(number)[index - start]
+
+    def _load(self, number: int) -> list[Sample]:
+        if number in self._cache:
+            self._cache.move_to_end(number)
+            return self._cache[number]
+        shard = self.shards[number]
+        reader = read_parquet_shard if shard.format == "parquet" else read_webdataset_shard
+        samples = list(reader(self.root / shard.path, self.modalities))
+        if len(samples) != shard.num_samples:
+            raise ValueError(
+                f"{shard.path}: manifest says {shard.num_samples} samples, found {len(samples)}"
+            )
+        self._cache[number] = samples
+        if len(self._cache) > self.max_cached_shards:
+            self._cache.popitem(last=False)
+        return samples
+
+
+def write_parquet_shard(samples: Sequence[Sample], path: Path, modalities: Sequence[str]) -> None:
+    """Write one row per sample, with a null feature list for a missing modality."""
+    columns: dict[str, pa.Array] = {
+        "sample_id": pa.array([s["sample_id"] for s in samples], pa.string()),
+        "target": pa.array([s["target"] for s in samples], pa.int64()),
+    }
+    for name in modalities:
+        rows = [s["inputs"][name].tolist() if name in s["inputs"] else None for s in samples]
+        columns[f"has_{name}"] = pa.array([row is not None for row in rows], pa.bool_())
+        columns[name] = pa.array(rows, pa.list_(pa.float32()))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table(columns), path)
+
+
+def read_parquet_shard(path: Path, modalities: Sequence[str]) -> Iterator[Sample]:
+    """Read a shard in the layout that `write_parquet_shard` produces."""
+    for row in pq.read_table(path, columns=["sample_id", "target", *modalities]).to_pylist():
+        inputs = {
+            name: torch.tensor(row[name], dtype=torch.float32)
+            for name in modalities
+            if row[name] is not None
+        }
+        yield Sample(sample_id=row["sample_id"], inputs=inputs, target=int(row["target"]))
+
+
+def write_webdataset_shard(samples: Iterable[Sample], path: Path) -> None:
+    """Write a WebDataset tar: `<id>.json` plus one `<id>.<modality>.npy` per modality."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w") as tar:
+        for sample in samples:
+            key = sample["sample_id"]
+            if not key or any(char in key for char in "./\\"):
+                raise ValueError(f"sample_id cannot be a WebDataset key: {key!r}")
+            _add_member(tar, f"{key}.json", json.dumps({"target": sample["target"]}).encode())
+            for name, tensor in sample["inputs"].items():
+                buffer = io.BytesIO()
+                np.save(buffer, tensor.numpy(), allow_pickle=False)
+                _add_member(tar, f"{key}.{name}.npy", buffer.getvalue())
+
+
+def read_webdataset_shard(path: Path, modalities: Sequence[str]) -> Iterator[Sample]:
+    """Stream samples from a WebDataset tar. Files of one sample must be adjacent."""
+    current: Sample | None = None
+    with tarfile.open(path, "r") as tar:
+        for member in tar:
+            file = tar.extractfile(member)
+            if file is None:
+                continue
+            key, _, suffix = member.name.partition(".")
+            if current is None or current["sample_id"] != key:
+                if current is not None:
+                    yield _with_target(current)
+                current = Sample(sample_id=key, inputs={}, target=-1)
+            if suffix == "json":
+                current["target"] = int(json.load(file)["target"])
+            elif suffix.endswith(".npy") and suffix.removesuffix(".npy") in modalities:
+                array = np.load(io.BytesIO(file.read()), allow_pickle=False)
+                current["inputs"][suffix.removesuffix(".npy")] = torch.from_numpy(array).float()
+    if current is not None:
+        yield _with_target(current)
+
+
+def _with_target(sample: Sample) -> Sample:
+    if sample["target"] < 0:
+        raise ValueError(f"sample {sample['sample_id']!r} has no target")
+    return sample
+
+
+def _add_member(tar: tarfile.TarFile, name: str, payload: bytes) -> None:
+    info = tarfile.TarInfo(name)  # the default mtime of 0 keeps shard checksums stable
+    info.size = len(payload)
+    tar.addfile(info, io.BytesIO(payload))

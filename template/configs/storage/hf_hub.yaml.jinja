@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: {{ license }}
+# Used by scripts/sync_hf.py. Training always reads the local copy in data_root.
+kind: hf_hub
+data_root: data/curated
+manifest_dir: data/manifests
+repo_id: null # for example: my-hf-user/{{ project_slug }}
+revision: main # pin a commit hash for a reproducible pull
+private: true

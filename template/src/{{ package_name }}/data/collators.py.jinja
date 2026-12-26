@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: {{ license }}
+"""Turn samples into padded, masked batches."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from functools import partial
+
+import torch
+from torch import Tensor
+from torch.utils.data import DataLoader, Dataset
+
+from {{ package_name }}.data.datasets import Sample
+
+
+@dataclass(frozen=True)
+class Batch:
+    """`masks[name][i]` is True when sample `i` has modality `name`."""
+
+    sample_ids: list[str]
+    inputs: dict[str, Tensor]
+    masks: dict[str, Tensor]
+    targets: Tensor
+
+    def to(self, device: torch.device) -> Batch:
+        return Batch(
+            sample_ids=self.sample_ids,
+            inputs={k: v.to(device, non_blocking=True) for k, v in self.inputs.items()},
+            masks={k: v.to(device, non_blocking=True) for k, v in self.masks.items()},
+            targets=self.targets.to(device, non_blocking=True),
+        )
+
+    def pin_memory(self) -> Batch:
+        """Let the DataLoader pin this custom type."""
+        return Batch(
+            sample_ids=self.sample_ids,
+            inputs={k: v.pin_memory() for k, v in self.inputs.items()},
+            masks={k: v.pin_memory() for k, v in self.masks.items()},
+            targets=self.targets.pin_memory(),
+        )
+
+
+def collate_multimodal(samples: Sequence[Sample], modality_dims: Mapping[str, int]) -> Batch:
+    """Stack samples and fill missing modalities with zeros."""
+    if not samples:
+        raise ValueError("cannot collate an empty list of samples")
+    inputs: dict[str, Tensor] = {}
+    masks: dict[str, Tensor] = {}
+    for name, dim in modality_dims.items():
+        rows = [sample["inputs"].get(name) for sample in samples]
+        for sample, row in zip(samples, rows, strict=True):
+            if row is not None and tuple(row.shape) != (dim,):
+                raise ValueError(
+                    f"{sample['sample_id']}: {name} has shape {tuple(row.shape)}, expected {(dim,)}"
+                )
+        inputs[name] = torch.stack([torch.zeros(dim) if row is None else row for row in rows])
+        masks[name] = torch.tensor([row is not None for row in rows], dtype=torch.bool)
+    return Batch(
+        sample_ids=[sample["sample_id"] for sample in samples],
+        inputs=inputs,
+        masks=masks,
+        targets=torch.tensor([sample["target"] for sample in samples], dtype=torch.long),
+    )
+
+
+def build_loader(
+    dataset: Dataset[Sample],
+    modality_dims: Mapping[str, int],
+    *,
+    batch_size: int,
+    seed: int,
+    shuffle: bool,
+    num_workers: int = 0,
+    pin_memory: bool = False,
+) -> DataLoader[Sample]:
+    """Create a loader whose shuffling depends only on `seed`."""
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        collate_fn=partial(collate_multimodal, modality_dims=dict(modality_dims)),
+        generator=torch.Generator().manual_seed(seed),
+    )
+
+
+def pad_sequences(sequences: Sequence[Tensor]) -> tuple[Tensor, Tensor]:
+    """Pad `[length, dim]` sequences. The mask is True for real positions."""
+    if not sequences:
+        raise ValueError("cannot pad an empty list of sequences")
+    lengths = torch.tensor([len(sequence) for sequence in sequences])
+    padded = torch.nn.utils.rnn.pad_sequence(list(sequences), batch_first=True)
+    return padded, torch.arange(padded.shape[1])[None, :] < lengths[:, None]
+
+
+def sample_context_target_masks(
+    num_positions: int,
+    context_ratio: float,
+    target_ratio: float,
+    generator: torch.Generator | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Draw disjoint, non-empty context and target masks for masked prediction."""
+    if not (context_ratio > 0 and target_ratio > 0 and context_ratio + target_ratio <= 1):
+        raise ValueError("ratios must be positive and sum to at most 1")
+    if num_positions < 2:
+        raise ValueError("need at least two positions")
+    num_target = min(max(1, int(num_positions * target_ratio)), num_positions - 1)
+    num_context = min(max(1, int(num_positions * context_ratio)), num_positions - num_target)
+    order = torch.randperm(num_positions, generator=generator)
+    context = torch.zeros(num_positions, dtype=torch.bool)
+    target = torch.zeros(num_positions, dtype=torch.bool)
+    context[order[:num_context]] = True
+    target[order[num_context : num_context + num_target]] = True
+    return context, target

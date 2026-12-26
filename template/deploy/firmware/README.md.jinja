@@ -1,0 +1,36 @@
+# Firmware
+
+How to take a trained model from this repository to a microcontroller or another edge device.
+
+## 1. Export to ONNX
+
+```bash
+uv sync --extra cpu --extra edge --group dev
+```
+
+Call `export_onnx` from `{{ package_name }}.eval.export`. The graph has a fixed batch size. Its inputs are one feature tensor and then one boolean mask per modality. A test checks that ONNX Runtime matches PyTorch.
+
+## 2. Convert for the target
+
+| Target | Next step |
+| --- | --- |
+| Linux boards | Run the ONNX file with ONNX Runtime |
+| Ambiq Apollo | Convert to a quantized TFLite model, then compile it to C with [heliaAOT](https://ambiqai.github.io/helia-aot/) |
+| Other Cortex-M | Convert to a quantized TFLite model, then use LiteRT for Microcontrollers |
+
+heliaAOT reads TFLite, not ONNX. This template does not include the ONNX to TFLite step or quantization, because both depend on your operators. Check accuracy again after each one.
+
+```bash
+uv tool install helia-aot
+helia-aot platforms list
+helia-aot convert --model.path model.tflite --module.path out --module.name {{ package_name }}
+```
+
+## 3. Record a benchmark
+
+Save one file per device and model in `deploy/benchmarks/`, with:
+
+- device, clock speed, toolchain and compiler version
+- model git commit and ONNX or TFLite SHA-256
+- latency, peak RAM, flash size and energy per inference
+- accuracy on the device compared with PyTorch, using `just evaluate`

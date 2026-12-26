@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: {{ license }}
+"""Schemas, checksums, duplicates, leakage and shard round trips."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+from conftest import DIMS, NUM_CLASSES
+from pandera.errors import SchemaErrors
+from pydantic import ValidationError
+
+from {{ package_name }}.contracts import (
+    DatasetManifest,
+    MultimodalBatchSpec,
+    ShardEntry,
+    validate_sample_table,
+)
+from {{ package_name }}.data.collators import Batch, build_loader
+from {{ package_name }}.data.datasets import (
+    Sample,
+    ShardDataset,
+    SyntheticMultimodalDataset,
+    write_parquet_shard,
+    write_webdataset_shard,
+)
+from {{ package_name }}.data.manifests import (
+    check_no_duplicates,
+    check_no_split_leakage,
+    compute_sha256,
+    verify_manifest_checksums,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def table(**changes: object) -> pd.DataFrame:
+    columns: dict[str, object] = {
+        "sample_id": ["a", "b", "c"],
+        "split": ["train", "val", "test"],
+        "has_image": [True, False, True],
+        "has_text": [True, True, False],
+        "target": [0, 1, 2],
+    }
+    return pd.DataFrame(columns | changes)
+
+
+def write_dataset(root: Path, samples: list[Sample]) -> DatasetManifest:
+    """Write one shard of each format."""
+    half = len(samples) // 2
+    write_parquet_shard(samples[:half], root / "train" / "0.parquet", list(DIMS))
+    write_webdataset_shard(samples[half:], root / "train" / "1.tar")
+    shards = [
+        ShardEntry(
+            path=path,
+            split="train",
+            format=kind,
+            num_samples=count,
+            sha256=compute_sha256(root / path),
+        )
+        for path, kind, count in [
+            ("train/0.parquet", "parquet", half),
+            ("train/1.tar", "webdataset", len(samples) - half),
+        ]
+    ]
+    return DatasetManifest(
+        name="tiny", version="1", created_at=datetime.now(UTC), modality_dims=DIMS, shards=shards
+    )
+
+
+def test_valid_sample_table_passes() -> None:
+    assert len(validate_sample_table(table())) == 3
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"sample_id": ["a", None, "c"]},
+        {"sample_id": ["a", "", "c"]},
+        {"split": ["train", "val", "holdout"]},
+        {"target": [0.0, None, 2.0]},
+        {"target": [0, -1, 2]},
+        {"has_image": [True, False, False], "has_text": [True, True, False]},
+    ],
+)
+def test_invalid_sample_table_fails(changes: dict[str, object]) -> None:
+    with pytest.raises(SchemaErrors):
+        validate_sample_table(table(**changes))
+
+
+@pytest.mark.parametrize("path", ["/etc/x", "../x", "a/../../x", "C:/x", "a\\b", "s3://x/y", ""])
+def test_shard_path_cannot_leave_the_root(path: str) -> None:
+    with pytest.raises(ValidationError):
+        ShardEntry(path=path, split="train", format="parquet", num_samples=1, sha256="0" * 64)
+
+
+def test_sha256_matches_a_known_value(tmp_path: Path) -> None:
+    file = tmp_path / "abc"
+    file.write_bytes(b"abc")
+    expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert compute_sha256(file) == expected
+
+
+def test_duplicates_are_caught() -> None:
+    check_no_duplicates(table())
+    with pytest.raises(ValueError, match="duplicate"):
+        check_no_duplicates(table(sample_id=["a", "a", "c"]))
+    with pytest.raises(ValueError, match="no sample_id"):
+        check_no_duplicates(table(sample_id=["a", None, "c"]))
+
+
+def test_leakage_is_caught_by_id_and_by_group() -> None:
+    clean = table(patient=["p1", "p2", "p3"])
+    check_no_split_leakage(clean, group_col="patient")
+    with pytest.raises(ValueError, match="sample_id"):
+        check_no_split_leakage(table(sample_id=["a", "a", "c"]))
+    leaky = table(patient=["p1", "p1", "p3"])
+    check_no_split_leakage(leaky)  # IDs alone look fine
+    with pytest.raises(ValueError, match="patient"):
+        check_no_split_leakage(leaky, group_col="patient")
+    with pytest.raises(ValueError, match="missing values"):
+        check_no_split_leakage(table(patient=["p1", None, "p3"]), group_col="patient")
+
+
+def test_manifest_round_trip_and_checksums(
+    tmp_path: Path, dataset: SyntheticMultimodalDataset
+) -> None:
+    manifest = write_dataset(tmp_path, [dataset[i] for i in range(len(dataset))])
+    manifest.save(tmp_path / "manifest.json")
+    assert DatasetManifest.load(tmp_path / "manifest.json") == manifest
+    verify_manifest_checksums(manifest, tmp_path)
+
+    shard = tmp_path / "train" / "1.tar"
+    original = shard.read_bytes()
+    shard.write_bytes(original + b"\0")
+    with pytest.raises(ValueError, match="checksum"):
+        verify_manifest_checksums(manifest, tmp_path)
+    shard.rename(tmp_path / "moved.tar")
+    with pytest.raises(FileNotFoundError):
+        verify_manifest_checksums(manifest, tmp_path)
+
+
+def test_manifest_rejects_repeated_shards(
+    tmp_path: Path, dataset: SyntheticMultimodalDataset
+) -> None:
+    manifest = write_dataset(tmp_path, [dataset[i] for i in range(4)])
+    with pytest.raises(ValidationError, match="more than once"):
+        DatasetManifest(**{**manifest.model_dump(), "shards": [manifest.shards[0]] * 2})
+
+
+@pytest.mark.parametrize("max_cached_shards", [1, 2])
+def test_shards_return_the_samples_that_were_written(
+    tmp_path: Path, dataset: SyntheticMultimodalDataset, max_cached_shards: int
+) -> None:
+    samples = [dataset[i] for i in range(len(dataset))]
+    manifest = write_dataset(tmp_path, samples)
+    loaded = ShardDataset(manifest, tmp_path, "train", max_cached_shards=max_cached_shards)
+    assert len(loaded) == len(samples)
+    for index in np.random.default_rng(0).permutation(len(samples)).tolist():
+        actual, expected = loaded[index], samples[index]
+        assert actual["sample_id"] == expected["sample_id"]
+        assert actual["target"] == expected["target"]
+        assert actual["inputs"].keys() == expected["inputs"].keys()
+        for name, value in expected["inputs"].items():
+            assert torch.equal(actual["inputs"][name], value)
+    with pytest.raises(IndexError):
+        loaded[len(samples)]
+    with pytest.raises(ValueError, match="val"):
+        ShardDataset(manifest, tmp_path, "val")
+
+
+def test_loader_batches_match_the_model_contract(dataset: SyntheticMultimodalDataset) -> None:
+    spec = MultimodalBatchSpec(modality_dims=DIMS, num_classes=NUM_CLASSES)
+    batches = list(build_loader(dataset, DIMS, batch_size=5, seed=0, shuffle=True))
+    assert sum(spec.check(b.inputs, b.masks, b.targets) for b in batches) == len(dataset)
+
+
+def test_batch_contract_rejects_bad_batches(micro_batch: Batch) -> None:
+    spec = MultimodalBatchSpec(modality_dims=DIMS, num_classes=NUM_CLASSES)
+    inputs, masks, targets = micro_batch.inputs, micro_batch.masks, micro_batch.targets
+    with pytest.raises(ValueError, match="modalities"):
+        spec.check({"image": inputs["image"]}, masks)
+    with pytest.raises(ValueError, match="shape"):
+        spec.check(inputs | {"text": inputs["text"][:, :-1]}, masks)
+    with pytest.raises(ValueError, match="mask"):
+        spec.check(inputs, masks | {"text": masks["text"].float()})
+    with pytest.raises(ValueError, match="targets"):
+        spec.check(inputs, masks, targets + NUM_CLASSES)

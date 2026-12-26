@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: {{ license }}
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
+
+# List the available recipes
+default:
+    @just --list
+
+# Install for CPU or Apple Silicon
+setup: setup-cpu
+
+# Install for CPU or Apple Silicon
+setup-cpu: _git
+    uv sync --extra cpu --group dev
+    uv run pre-commit install
+
+# Install for an NVIDIA GPU (Linux, WSL2 or Windows)
+setup-gpu: _git
+    uv sync --extra cuda --group dev
+    uv run pre-commit install
+
+# pre-commit needs a repository; `git init` leaves an existing one unchanged.
+_git:
+    git init --quiet
+
+# Lint, check formatting and type-check
+check:
+    uv run ruff check .
+    uv run ruff format --check .
+    uv run basedpyright src/
+
+# Fix lint and formatting
+fix:
+    uv run ruff check --fix .
+    uv run ruff format .
+
+# Run the CPU test suite
+test *ARGS:
+    uv run pytest {% raw %}{{ ARGS }}{% endraw %}
+
+# Run every test, including GPU and slow ones
+test-gpu:
+    uv run pytest -m "gpu or not gpu"
+
+# Train for two steps end to end
+smoke:
+    uv run python scripts/train.py hardware=cpu_smoke data=dev_tiny
+
+# Compare two prediction files with a paired bootstrap test
+evaluate *ARGS:
+    uv run python scripts/evaluate.py {% raw %}{{ ARGS }}{% endraw %}
+{% if include_curator %}
+# Run the curation pipeline in its own environment
+curate *ARGS:
+    uv --directory curation run python pipelines/run.py {% raw %}{{ ARGS }}{% endraw %}
+
+# Test the curation pipeline
+test-curation:
+    uv --directory curation run pytest
+{% endif %}
+# Delete the marker files Windows adds to downloads
+[unix]
+clean-wsl:
+    find . -name '*:Zone.Identifier' -delete

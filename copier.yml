@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: MIT
+# Multi-line `_exclude` blocks are ignored by Copier < 9.18, which would leave
+# switched-off modules in the generated project without any error.
+_min_copier_version: "9.18.0"
+_subdirectory: template
+_templates_suffix: .jinja
+
+project_name:
+  type: str
+  help: Human-readable project title
+  default: Aule Multimodal
+  validator: "{% if not (project_name | trim) %}The project name cannot be empty.{% endif %}"
+
+project_slug:
+  type: str
+  help: Repository and distribution name (kebab-case)
+  default: "{{ project_name | lower | regex_replace('[^a-z0-9]+', '-') | regex_replace('^[^a-z]+|-+$', '') }}"
+  validator: >-
+    {% if not (project_slug | regex_search('^[a-z][a-z0-9-]+$'))
+          or project_slug.endswith('-') or '--' in project_slug %}
+    Use kebab-case: start with a letter, then letters, digits and single hyphens, e.g. fly-seq.
+    {% endif %}
+
+package_name:
+  type: str
+  help: Python import name (snake_case)
+  default: "{{ project_slug | replace('-', '_') }}"
+  validator: >-
+    {% if not (package_name | regex_search('^[a-z][a-z0-9_]+$')) or package_name | length > 40 %}
+    Use snake_case, at most 40 characters: start with a letter, then letters, digits and underscores, e.g. fly_seq.
+    {% elif package_name in [
+      'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del', 'elif', 'else',
+      'except', 'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not',
+      'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield'] %}
+    That is a Python keyword.
+    {% elif package_name in [
+      'configs', 'curation', 'data', 'deploy', 'huggingface_hub', 'hydra', 'hypothesis', 'json', 'mlflow',
+      'numpy', 'omegaconf', 'onnx', 'pandas', 'pandera', 'pyarrow', 'pydantic', 'pytest', 'random', 'ray',
+      'scripts', 'src', 'test', 'tests', 'torch', 'types', 'typing', 'wandb'] %}
+    That name would shadow a dependency, a standard-library module or a project folder.
+    {% endif %}
+
+description:
+  type: str
+  help: One-line project description
+  default: Reproducible multimodal machine learning experiments.
+
+author_name:
+  type: str
+  help: Author name
+  default: Dan Landayan
+
+github_username:
+  type: str
+  help: GitHub user or organization
+  default: magicmayonaise
+
+python_version:
+  type: str
+  help: Minimum Python version
+  default: "3.12"
+  choices: ["3.11", "3.12", "3.13"]
+
+license:
+  type: str
+  help: License for the generated project
+  default: MIT
+  choices: [MIT, Apache-2.0]
+
+experiment_tracker:
+  type: str
+  help: Experiment tracker (JSONL and Markdown logs are always written)
+  default: wandb
+  choices: [local, wandb, mlflow]
+
+include_curator:
+  type: bool
+  help: Add the isolated curation/ project for NVIDIA NeMo Curator?
+  default: false
+
+include_edge_deploy:
+  type: bool
+  help: Add deploy/ and ONNX export dependencies for edge benchmarks?
+  default: false
+
+include_hf_sync:
+  type: bool
+  help: Add Hugging Face Hub data sync?
+  default: true
+
+# Defining `_exclude` replaces Copier's defaults, so they are repeated first.
+# No trailing slashes: `/curation/` would skip the files but still create the folder.
+_exclude:
+  - "~*"
+  - "*.py[co]"
+  - __pycache__
+  - .git
+  - .DS_Store
+  - .svn
+  - |
+    {% if not include_curator %}
+    /curation
+    /reports/curation
+    {% endif %}
+  - |
+    {% if not include_edge_deploy %}
+    /deploy
+    {% endif %}
+  - |
+    {% if not include_hf_sync %}
+    /configs/storage/hf_hub.yaml
+    /scripts/sync_hf.py
+    {% endif %}
+
+_message_after_copy: |
+
+  {{ project_name }} is ready in {{ _copier_conf.dst_path }}
+
+  Next:
+    cd {{ _copier_conf.dst_path }}
+    just setup        (CPU or Apple Silicon; use `just setup-gpu` for NVIDIA)
+    just check
+    just test
+    just smoke
+
+  No `just`? Install it with: uv tool install rust-just

@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: {{ license }}
+"""If the model cannot memorize one batch, something in the training path is broken."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+import torch
+
+from {{ package_name }}.data.collators import Batch
+from {{ package_name }}.models.system import MultimodalSystem
+from {{ package_name }}.training.loop import (
+    TrainConfig,
+    resolve_device,
+    train,
+)
+
+ModelFactory = Callable[..., MultimodalSystem]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fusion", ["mean", "gated"])
+def test_overfit_one_batch(make_model: ModelFactory, micro_batch: Batch, fusion: str) -> None:
+    losses = train(make_model(fusion), [micro_batch], TrainConfig(max_steps=40, learning_rate=1e-2))
+    assert losses[-1] < 0.1 * losses[0]
+
+
+@pytest.mark.unit
+def test_gradient_accumulation_matches_a_repeated_batch(
+    make_model: ModelFactory, micro_batch: Batch
+) -> None:
+    once, accumulated = make_model(), make_model()
+    train(once, [micro_batch], TrainConfig(max_steps=2))
+    train(accumulated, [micro_batch], TrainConfig(max_steps=2, grad_accum_steps=4))
+    for a, b in zip(once.parameters(), accumulated.parameters(), strict=True):
+        assert torch.allclose(a, b, atol=1e-6)
+
+
+@pytest.mark.unit
+def test_bad_runs_fail_loudly(make_model: ModelFactory, micro_batch: Batch) -> None:
+    with pytest.raises(ValueError, match="no batches"):
+        train(make_model(), [], TrainConfig(max_steps=1))
+    with pytest.raises(ValueError, match="fp16"):
+        TrainConfig(max_steps=1, amp="fp16")
+    broken = make_model()
+    torch.nn.init.constant_(broken.head.proj.weight, float("nan"))
+    with pytest.raises(FloatingPointError, match="step 1"):
+        train(broken, [micro_batch], TrainConfig(max_steps=1))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("amp", ["off", "fp16"])
+def test_overfit_one_batch_on_gpu(make_model: ModelFactory, micro_batch: Batch, amp: str) -> None:
+    config = TrainConfig(
+        max_steps=60,
+        learning_rate=1e-2,
+        grad_accum_steps=2,
+        amp=amp,
+        device=str(resolve_device("cuda")),
+    )
+    losses = train(make_model(), [micro_batch], config)
+    assert losses[-1] < 0.1 * losses[0]

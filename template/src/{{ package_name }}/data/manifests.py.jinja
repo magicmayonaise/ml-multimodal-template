@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: {{ license }}
+"""Integrity checks for manifests, shards and splits."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import pandas as pd
+
+from {{ package_name }}.contracts import DatasetManifest
+
+
+def compute_sha256(path: Path) -> str:
+    """Hash a file without loading it into memory."""
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def verify_manifest_checksums(manifest: DatasetManifest, root: Path) -> None:
+    """Raise if any shard is missing or differs from its recorded checksum."""
+    missing = [shard.path for shard in manifest.shards if not (root / shard.path).is_file()]
+    if missing:
+        raise FileNotFoundError(f"{len(missing)} shard(s) missing under {root}: {missing[:5]}")
+    changed = [s.path for s in manifest.shards if compute_sha256(root / s.path) != s.sha256]
+    if changed:
+        raise ValueError(f"{len(changed)} shard(s) do not match their checksum: {changed[:5]}")
+
+
+def check_no_duplicates(df: pd.DataFrame, id_col: str = "sample_id") -> None:
+    """Raise if an ID is missing or appears more than once."""
+    ids = df[id_col]
+    if ids.isna().any():
+        raise ValueError(f"{int(ids.isna().sum())} row(s) have no {id_col}")
+    duplicated = ids[ids.duplicated()].unique().tolist()
+    if duplicated:
+        raise ValueError(f"{len(duplicated)} duplicate {id_col} value(s): {duplicated[:5]}")
+
+
+def check_no_split_leakage(
+    df: pd.DataFrame,
+    id_col: str = "sample_id",
+    split_col: str = "split",
+    group_col: str | None = None,
+) -> None:
+    """Raise if a sample, or a group such as a patient or video, is in several splits."""
+    for column in (id_col, group_col):
+        if column is None:
+            continue
+        if df[column].isna().any():
+            raise ValueError(f"cannot check leakage: {column} has missing values")
+        splits_per_key = df.groupby(column)[split_col].nunique()
+        leaked = splits_per_key[splits_per_key > 1].index.tolist()
+        if leaked:
+            raise ValueError(f"{len(leaked)} {column} value(s) span several splits: {leaked[:5]}")

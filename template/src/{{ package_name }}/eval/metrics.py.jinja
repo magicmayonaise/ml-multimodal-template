@@ -1,0 +1,322 @@
+# SPDX-License-Identifier: {{ license }}
+"""Text and classification metrics, and a paired bootstrap significance test."""
+
+from __future__ import annotations
+
+import math
+import re
+import string
+from collections import Counter
+from collections.abc import Hashable, Mapping, Sequence
+from typing import Any, Literal, TypedDict
+
+import numpy as np
+import numpy.typing as npt
+from pydantic import BaseModel, ConfigDict
+
+FloatArray = npt.NDArray[np.float64]
+Alternative = Literal["two-sided", "greater"]
+
+# Below this size the bootstrap p-value reports far more false positives than alpha:
+# about 16% at n=5 and 11% at n=10 for alpha=0.05 with normally distributed differences.
+MIN_BOOTSTRAP_SAMPLES = 30
+
+
+# --- Text ---
+
+
+def normalize_text(text: str) -> str:
+    """Lowercase, then remove punctuation, English articles and extra spaces (SQuAD)."""
+    text = "".join(char for char in text.lower() if char not in string.punctuation)
+    return " ".join(re.sub(r"\b(a|an|the)\b", " ", text).split())
+
+
+def exact_match(predictions: Sequence[str], references: Sequence[str]) -> float:
+    """Share of predictions that equal their reference after normalization."""
+    _check_paired(predictions, references)
+    hits = [
+        normalize_text(p) == normalize_text(r) for p, r in zip(predictions, references, strict=True)
+    ]
+    return sum(hits) / len(hits)
+
+
+def token_f1(predictions: Sequence[str], references: Sequence[str]) -> float:
+    """Mean token-overlap F1 (SQuAD)."""
+    _check_paired(predictions, references)
+    scores = [_token_f1(p, r) for p, r in zip(predictions, references, strict=True)]
+    return sum(scores) / len(scores)
+
+
+def _token_f1(prediction: str, reference: str) -> float:
+    pred, ref = normalize_text(prediction).split(), normalize_text(reference).split()
+    if not pred or not ref:
+        return float(pred == ref)
+    overlap = sum((Counter(pred) & Counter(ref)).values())
+    return 2 * overlap / (len(pred) + len(ref))
+
+
+def corpus_bleu(
+    hypotheses: Sequence[str], references: Sequence[Sequence[str]], max_n: int = 4
+) -> float:
+    """Corpus BLEU in [0, 1] on whitespace tokens, with add-one smoothing above unigrams.
+
+    `references[i]` lists every reference for `hypotheses[i]`.
+    """
+    _check_paired(hypotheses, references)
+    matches, totals = [0] * max_n, [0] * max_n
+    hyp_len = ref_len = 0
+    for hypothesis, refs in zip(hypotheses, references, strict=True):
+        if not refs:
+            raise ValueError("every hypothesis needs at least one reference")
+        hyp = hypothesis.split()
+        ref_tokens = [ref.split() for ref in refs]
+        hyp_len += len(hyp)
+        ref_len += min((abs(len(ref) - len(hyp)), len(ref)) for ref in ref_tokens)[1]
+        for n in range(1, max_n + 1):
+            allowed: Counter[tuple[str, ...]] = Counter()
+            for ref in ref_tokens:
+                allowed |= _ngrams(ref, n)
+            counts = _ngrams(hyp, n)
+            matches[n - 1] += sum((counts & allowed).values())
+            totals[n - 1] += sum(counts.values())
+    if matches[0] == 0:
+        return 0.0
+    log_precision = math.log(matches[0] / totals[0])
+    for matched, total in zip(matches[1:], totals[1:], strict=True):
+        log_precision += math.log((matched + 1) / (total + 1))
+    brevity = min(0.0, 1 - ref_len / hyp_len)
+    return math.exp(brevity + log_precision / max_n)
+
+
+def _ngrams(tokens: Sequence[str], n: int) -> Counter[tuple[str, ...]]:
+    return Counter(tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1))
+
+
+def rouge_l_f1(predictions: Sequence[str], references: Sequence[str]) -> float:
+    """Mean ROUGE-L F1 on lowercase whitespace tokens."""
+    _check_paired(predictions, references)
+    scores: list[float] = []
+    for prediction, reference in zip(predictions, references, strict=True):
+        pred, ref = prediction.lower().split(), reference.lower().split()
+        if not pred or not ref:
+            scores.append(float(pred == ref))
+            continue
+        scores.append(2 * _lcs_length(pred, ref) / (len(pred) + len(ref)))
+    return sum(scores) / len(scores)
+
+
+def _lcs_length(a: Sequence[str], b: Sequence[str]) -> int:
+    previous = [0] * (len(b) + 1)
+    for token in a:
+        current = [0]
+        for j, other in enumerate(b):
+            current.append(previous[j] + 1 if token == other else max(previous[j + 1], current[j]))
+        previous = current
+    return previous[-1]
+
+
+def perplexity_from_nll(total_nll: float, num_tokens: int) -> float:
+    """Perplexity from a summed negative log-likelihood in nats."""
+    if num_tokens <= 0:
+        raise ValueError("num_tokens must be positive")
+    if not math.isfinite(total_nll):
+        raise ValueError("total_nll must be finite")
+    try:
+        return math.exp(total_nll / num_tokens)
+    except OverflowError:
+        return math.inf
+
+
+# --- Classification ---
+
+
+class ClassificationMetrics(TypedDict):
+    accuracy: float
+    precision: float
+    recall: float
+    f1: float
+
+
+def classification_metrics(
+    y_true: Sequence[Hashable],
+    y_pred: Sequence[Hashable],
+    *,
+    average: Literal["macro", "micro", "binary"] = "macro",
+    positive_label: Hashable = 1,
+) -> ClassificationMetrics:
+    """Accuracy, precision, recall and F1. A ratio with a zero denominator counts as 0."""
+    _check_paired(y_true, y_pred)
+    pairs = list(zip(y_true, y_pred, strict=True))
+    labels = {positive_label} if average == "binary" else set(y_true) | set(y_pred)
+    counts = [
+        (
+            sum(t == label and p == label for t, p in pairs),
+            sum(t != label and p == label for t, p in pairs),
+            sum(t == label and p != label for t, p in pairs),
+        )
+        for label in labels
+    ]
+    if average == "micro":
+        counts = [(sum(c[0] for c in counts), sum(c[1] for c in counts), sum(c[2] for c in counts))]
+    size = len(counts)
+    return ClassificationMetrics(
+        accuracy=sum(t == p for t, p in pairs) / len(pairs),
+        precision=math.fsum(_ratio(tp, tp + fp) for tp, fp, _ in counts) / size,
+        recall=math.fsum(_ratio(tp, tp + fn) for tp, _, fn in counts) / size,
+        f1=math.fsum(_ratio(2 * tp, 2 * tp + fp + fn) for tp, fp, fn in counts) / size,
+    )
+
+
+def _ratio(numerator: int, denominator: int) -> float:
+    return numerator / denominator if denominator else 0.0
+
+
+# --- Paired bootstrap ---
+
+
+class BootstrapResult(BaseModel):
+    """`warning` is set when the sample is too small for the p-value to be trusted."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    metric_name: str
+    baseline_mean: float
+    candidate_mean: float
+    observed_delta: float
+    ci_low: float
+    ci_high: float
+    p_value: float
+    alpha: float
+    is_significant: bool
+    n_samples: int
+    n_resamples: int
+    seed: int
+    alternative: Alternative
+    warning: str | None = None
+
+
+def paired_bootstrap_test(
+    baseline_scores: npt.ArrayLike,
+    candidate_scores: npt.ArrayLike,
+    *,
+    metric_name: str = "score",
+    n_resamples: int = 10_000,
+    alpha: float = 0.05,
+    seed: int = 42,
+    alternative: Alternative = "two-sided",
+) -> BootstrapResult:
+    """Test whether the candidate's mean per-example score differs from the baseline's.
+
+    The confidence interval is a two-sided percentile interval. The p-value comes from
+    resampling differences that are centered on zero, with add-one smoothing so it is
+    never 0. Results below MIN_BOOTSTRAP_SAMPLES are never marked significant.
+
+    Scores must be per-example values where higher is better.
+    """
+    baseline = np.asarray(baseline_scores, dtype=np.float64)
+    candidate = np.asarray(candidate_scores, dtype=np.float64)
+    if baseline.ndim != 1 or baseline.shape != candidate.shape:
+        raise ValueError(f"scores must be 1-D and paired: {baseline.shape} vs {candidate.shape}")
+    if baseline.size == 0:
+        raise ValueError("scores are empty")
+    if not (np.isfinite(baseline).all() and np.isfinite(candidate).all()):
+        raise ValueError("scores contain NaN or infinity")
+    if n_resamples < 1:
+        raise ValueError("n_resamples must be positive")
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be between 0 and 1")
+    if alternative not in ("two-sided", "greater"):
+        raise ValueError(f"unknown alternative: {alternative!r}")
+
+    diffs = candidate - baseline
+    n = diffs.size
+    observed = float(np.mean(diffs))
+    delta_boot = _bootstrap_means(diffs, n_resamples, np.random.default_rng(seed))
+    ci_low, ci_high = np.quantile(delta_boot, [alpha / 2, 1 - alpha / 2])
+
+    # Shifting the bootstrap means equals resampling `diffs - observed` with the same draws.
+    null_boot = delta_boot - observed
+    # Rounding must not turn a tie into a miss: ties are common with 0/1 scores.
+    tolerance = 1e-12 * max(1.0, float(np.abs(diffs).max()))
+    if alternative == "two-sided":
+        extreme = int(np.sum(np.abs(null_boot) >= abs(observed) - tolerance))
+    else:
+        extreme = int(np.sum(null_boot >= observed - tolerance))
+    p_value = (extreme + 1) / (n_resamples + 1)
+
+    warning = None
+    if n < MIN_BOOTSTRAP_SAMPLES:
+        warning = (
+            f"only {n} samples: the p-value is unreliable below {MIN_BOOTSTRAP_SAMPLES}, "
+            "so this result is not marked significant"
+        )
+    return BootstrapResult(
+        metric_name=metric_name,
+        baseline_mean=float(np.mean(baseline)),
+        candidate_mean=float(np.mean(candidate)),
+        observed_delta=observed,
+        ci_low=float(ci_low),
+        ci_high=float(ci_high),
+        p_value=p_value,
+        alpha=alpha,
+        is_significant=bool(p_value < alpha) and warning is None,
+        n_samples=n,
+        n_resamples=n_resamples,
+        seed=seed,
+        alternative=alternative,
+        warning=warning,
+    )
+
+
+def _bootstrap_means(values: FloatArray, n_resamples: int, rng: np.random.Generator) -> FloatArray:
+    """Resample in chunks of at most 1,000 rows and about 10 million draws."""
+    chunk = max(1, min(1_000, 10_000_000 // values.size))
+    means = np.empty(n_resamples, dtype=np.float64)
+    for start in range(0, n_resamples, chunk):
+        rows = min(chunk, n_resamples - start)
+        draws = rng.integers(0, values.size, size=(rows, values.size))
+        means[start : start + rows] = values[draws].mean(axis=1)
+    return means
+
+
+def align_paired_scores(
+    baseline_records: Sequence[Mapping[str, Any]],
+    candidate_records: Sequence[Mapping[str, Any]],
+    id_key: str = "sample_id",
+    score_key: str = "score",
+) -> tuple[FloatArray, FloatArray]:
+    """Match two sets of records by ID. The IDs must be unique and identical."""
+    baseline = _scores_by_id(baseline_records, id_key, score_key, "baseline")
+    candidate = _scores_by_id(candidate_records, id_key, score_key, "candidate")
+    missing = sorted(baseline.keys() - candidate.keys(), key=str)
+    extra = sorted(candidate.keys() - baseline.keys(), key=str)
+    if missing or extra:
+        raise ValueError(
+            f"{id_key} values differ: {len(missing)} missing from the candidate {missing[:5]}, "
+            f"{len(extra)} not in the baseline {extra[:5]}"
+        )
+    ids = sorted(baseline, key=str)
+    return (
+        np.array([baseline[i] for i in ids], dtype=np.float64),
+        np.array([candidate[i] for i in ids], dtype=np.float64),
+    )
+
+
+def _scores_by_id(
+    records: Sequence[Mapping[str, Any]], id_key: str, score_key: str, name: str
+) -> dict[Hashable, float]:
+    scores: dict[Hashable, float] = {}
+    for position, record in enumerate(records):
+        if record.get(id_key) is None or record.get(score_key) is None:
+            raise ValueError(f"{name} record {position} needs {id_key!r} and {score_key!r}")
+        if record[id_key] in scores:
+            raise ValueError(f"{name} has a duplicate {id_key}: {record[id_key]!r}")
+        scores[record[id_key]] = float(record[score_key])
+    return scores
+
+
+def _check_paired(a: Sequence[Any], b: Sequence[Any]) -> None:
+    if len(a) != len(b):
+        raise ValueError(f"lengths differ: {len(a)} vs {len(b)}")
+    if not a:
+        raise ValueError("inputs are empty")

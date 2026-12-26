@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: {{ license }}
+"""Curate records into Parquet shards, a manifest and a drop report.
+
+Run from the project root with `just curate`, or from curation/ with
+`uv run python pipelines/run.py [key=value ...]`. Relative paths in the config are
+relative to curation/.
+
+The `local` engine is a working stub on synthetic records, so the whole path from
+curation to training can be tested without NeMo Curator. For real data, replace
+`load_records` and `filter_records` with NeMo Curator stages behind `engine: ray`.
+Keep the output layout: training depends on it.
+"""
+
+import hashlib
+import json
+import sys
+from collections import Counter
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+from omegaconf import OmegaConf
+
+CURATION = Path(__file__).resolve().parents[1]
+Record = dict[str, Any]
+
+
+def load_records(cfg: Record) -> list[Record]:
+    """Create noisy records, including the kinds of defects that curation removes."""
+    source, dims = cfg["source"], cfg["modality_dims"]
+    rng = np.random.default_rng(source["seed"])
+    prototypes = {name: rng.normal(size=(source["num_classes"], dim)) for name, dim in dims.items()}
+    records: list[Record] = []
+    for index in range(source["num_records"]):
+        target = int(rng.integers(source["num_classes"]))
+        record: Record = {"sample_id": f"sample-{index:06d}", "target": target}
+        for name, dim in dims.items():
+            features = prototypes[name][target] + 0.5 * rng.normal(size=dim)
+            record[name] = features.astype(np.float32).tolist() if rng.random() > 0.15 else None
+        records.append(record)
+    records.append({**records[0], "sample_id": "copy-of-0"})
+    records.append({**records[1], "sample_id": "no-target", "target": None})
+    return records
+
+
+def filter_records(records: Sequence[Record], modalities: Sequence[str]) -> tuple[list, Counter]:
+    """Drop unusable records. Return the kept records and a count per reason."""
+    kept: list[Record] = []
+    dropped: Counter[str] = Counter()
+    seen: set[str] = set()
+    for record in records:
+        if record["target"] is None:
+            dropped["missing_target"] += 1
+        elif all(record[name] is None for name in modalities):
+            dropped["no_modality"] += 1
+        elif (key := content_hash(record, modalities)) in seen:
+            dropped["duplicate_content"] += 1
+        else:
+            seen.add(key)
+            kept.append(record)
+    return kept, dropped
+
+
+def content_hash(record: Record, modalities: Sequence[str]) -> str:
+    content = json.dumps([record[name] for name in modalities])
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
+def assign_split(record: Record, modalities: Sequence[str], splits: dict[str, float]) -> str:
+    """Split by content hash, so a sample keeps its split when the dataset grows."""
+    position = int(content_hash(record, modalities)[:8], 16) / 2**32
+    total = sum(splits.values())
+    edge = 0.0
+    for name, share in splits.items():
+        edge += share / total
+        if position < edge:
+            return name
+    return list(splits)[-1]
+
+
+def write_shard(records: Sequence[Record], path: Path, modalities: Sequence[str]) -> str:
+    """Write one Parquet shard and return its SHA-256."""
+    columns = {
+        "sample_id": pa.array([r["sample_id"] for r in records], pa.string()),
+        "target": pa.array([r["target"] for r in records], pa.int64()),
+    }
+    for name in modalities:
+        columns[f"has_{name}"] = pa.array([r[name] is not None for r in records], pa.bool_())
+        columns[name] = pa.array([r[name] for r in records], pa.list_(pa.float32()))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table(columns), path)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_json(value: Record, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(value, indent=2, sort_keys=True)
+    path.write_text(text + "\n", encoding="utf-8", newline="\n")
+
+
+def run(cfg: Record) -> Record:
+    """Run the pipeline and return the manifest."""
+    if cfg["engine"] != "local":
+        raise NotImplementedError(
+            f"engine {cfg['engine']!r} has no stages yet: add yours in pipelines/run.py"
+        )
+    modalities = list(cfg["modality_dims"])
+    output = {key: CURATION / value for key, value in cfg["output"].items()}
+    records = load_records(cfg)
+    kept, dropped = filter_records(records, modalities)
+
+    by_split: dict[str, list[Record]] = {name: [] for name in cfg["splits"]}
+    for record in kept:
+        by_split[assign_split(record, modalities, cfg["splits"])].append(record)
+
+    shards: list[Record] = []
+    size = cfg["shard_size"]
+    for split, rows in by_split.items():
+        for number, start in enumerate(range(0, len(rows), size)):
+            chunk = rows[start : start + size]
+            path = f"{cfg['name']}/{cfg['version']}/{split}-{number:05d}.parquet"
+            sha256 = write_shard(chunk, output["data_root"] / path, modalities)
+            shards.append(
+                {
+                    "path": path,
+                    "split": split,
+                    "format": "parquet",
+                    "num_samples": len(chunk),
+                    "sha256": sha256,
+                }
+            )
+
+    # This must match DatasetManifest in the training package.
+    manifest: Record = {
+        "schema_version": 1,
+        "name": cfg["name"],
+        "version": cfg["version"],
+        "created_at": datetime.now(UTC).isoformat(),
+        "modality_dims": cfg["modality_dims"],
+        "shards": shards,
+    }
+    write_json(manifest, output["manifest_dir"] / f"{cfg['name']}.json")
+    report = {
+        "input": len(records),
+        "kept": len(kept),
+        "dropped": dict(dropped),
+        "splits": {split: len(rows) for split, rows in by_split.items()},
+    }
+    write_json(report, output["report_dir"] / f"{cfg['name']}.json")
+    print(json.dumps(report, indent=2))
+    return manifest
+
+
+def load_config(overrides: Sequence[str] = ()) -> Record:
+    base = OmegaConf.load(CURATION / "configs" / "base_ray.yaml")
+    OmegaConf.set_struct(base, True)
+    merged = OmegaConf.merge(base, OmegaConf.from_dotlist(list(overrides)))
+    return OmegaConf.to_container(merged, resolve=True)
+
+
+if __name__ == "__main__":
+    run(load_config(sys.argv[1:]))

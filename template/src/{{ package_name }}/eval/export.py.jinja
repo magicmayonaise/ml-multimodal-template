@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: {{ license }}
+"""Export frozen embeddings and ONNX graphs."""
+
+from __future__ import annotations
+
+import importlib.util
+from collections.abc import Iterable
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+
+from {{ package_name }}.data.collators import Batch
+from {{ package_name }}.models.system import MultimodalSystem
+
+
+@torch.no_grad()
+def export_embeddings(model: MultimodalSystem, batches: Iterable[Batch], path: Path) -> int:
+    """Write `sample_ids`, `embeddings` and `targets` to an .npz file. Return the count."""
+    device = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    ids: list[str] = []
+    embeddings: list[Tensor] = []
+    targets: list[Tensor] = []
+    for batch in batches:
+        moved = batch.to(device)
+        ids.extend(batch.sample_ids)
+        embeddings.append(model(moved.inputs, moved.masks).embedding.float().cpu())
+        targets.append(batch.targets)
+    model.train(was_training)
+    if not ids:
+        raise ValueError("there are no batches to export")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        path,
+        sample_ids=np.array(ids),
+        embeddings=torch.cat(embeddings).numpy(),
+        targets=torch.cat(targets).numpy(),
+    )
+    return len(ids)
+
+
+class _LogitsOnly(nn.Module):
+    """Positional tensors in, logits out: the interface ONNX runtimes expect."""
+
+    def __init__(self, model: MultimodalSystem) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, *tensors: Tensor) -> Tensor:
+        names = self.model.modalities
+        inputs = dict(zip(names, tensors[: len(names)], strict=True))
+        masks = dict(zip(names, tensors[len(names) :], strict=True))
+        return self.model(inputs, masks).logits
+
+
+def export_onnx(model: MultimodalSystem, batch: Batch, path: Path) -> None:
+    """Export the model with a fixed batch size, which suits edge runtimes.
+
+    The inputs are one feature tensor and then one boolean mask per modality.
+    """
+    if importlib.util.find_spec("onnxscript") is None:
+        raise RuntimeError("ONNX export needs the packages onnx and onnxscript")
+    names = model.modalities
+    example = batch.to(torch.device("cpu"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.onnx.export(
+        _LogitsOnly(model).cpu().eval(),
+        tuple(example.inputs[n] for n in names) + tuple(example.masks[n] for n in names),
+        path,
+        input_names=[*names, *(f"{name}_mask" for name in names)],
+        output_names=["logits"],
+        dynamo=True,
+        external_data=False,
+    )

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: {{ license }}
+"""Checks for collapsed representations."""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+from torch.nn import functional as F
+
+
+def embedding_std(embeddings: Tensor) -> float:
+    """Mean per-dimension standard deviation. Near 0 means the embeddings collapsed."""
+    return float(_prepare(embeddings).std(dim=0, correction=0).mean())
+
+
+def effective_rank(embeddings: Tensor) -> float:
+    """Exponential of the entropy of the normalized singular values (RankMe).
+
+    Ranges from 1, when all embeddings lie on one line, to min(n, d). All zeros give 0.
+    """
+    singular_values = torch.linalg.svdvals(_prepare(embeddings))
+    total = singular_values.sum()
+    if total <= 0:
+        return 0.0
+    return float(torch.exp(torch.special.entr(singular_values / total).sum()))
+
+
+def mean_pairwise_cosine(embeddings: Tensor) -> float:
+    """Mean cosine similarity over distinct pairs. Near 1 means the embeddings collapsed."""
+    unit = F.normalize(_prepare(embeddings), dim=1)
+    n = unit.shape[0]
+    return float((unit.sum(dim=0).square().sum() - unit.square().sum()) / (n * (n - 1)))
+
+
+def _prepare(embeddings: Tensor) -> Tensor:
+    if embeddings.ndim != 2 or embeddings.shape[0] < 2:
+        raise ValueError(f"expected at least two [n, d] embeddings, got {tuple(embeddings.shape)}")
+    # The CPU in double precision: svdvals is not available on every accelerator.
+    return embeddings.detach().cpu().double()

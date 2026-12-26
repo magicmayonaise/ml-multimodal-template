@@ -1,0 +1,10 @@
+# Pull request review checklist
+
+- [ ] **CI** is green, including the secret scan.
+- [ ] **Determinism:** new random operations use a seeded generator, and `test_reproducibility.py` still passes.
+- [ ] **Data leakage:** splits are checked with `check_no_split_leakage`, with `group_col` when samples share a source such as a patient, speaker or video.
+- [ ] **Data changes** come with a new manifest version. Existing shards are never edited.
+- [ ] **Ablations** include the paired bootstrap table with its p-value and sample size. Warnings in the report are addressed.
+- [ ] **Shapes:** new model code is tested with full input and with a missing modality.
+- [ ] **Secrets and large files:** no keys, weights or raw data in the diff.
+- [ ] **Offline/online wall:** `src/` does not import curation frameworks.

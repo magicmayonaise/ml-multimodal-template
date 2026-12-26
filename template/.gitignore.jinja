@@ -1,0 +1,49 @@
+# Data: only manifests are tracked
+data/raw/*
+data/curated/*
+!data/raw/.gitkeep
+!data/curated/.gitkeep
+*.parquet
+*.tar
+
+# Runs, weights and arrays
+runs/*
+!runs/.gitkeep
+outputs/
+multirun/
+wandb/
+mlruns/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.onnx.data
+*.h5ad
+*.npz
+
+# Exceptions to the rules above
+!tests/fixtures/**
+!data/manifests/**
+
+# Python
+.venv/
+__pycache__/
+*.py[co]
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.ipynb_checkpoints/
+dist/
+
+# Operating systems, editors and agents
+*:Zone.Identifier
+.DS_Store
+.idea/
+.camber/
+.claude/worktrees/
+CLAUDE.local.md
+
+# Secrets
+.env
+.env.local

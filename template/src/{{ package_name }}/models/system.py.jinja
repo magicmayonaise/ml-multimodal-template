@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: {{ license }}
+"""The complete multimodal model."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Literal, NamedTuple
+
+import torch
+from torch import Tensor, nn
+
+from {{ package_name }}.contracts import MultimodalBatchSpec
+from {{ package_name }}.models.encoders.base import MLPEncoder
+from {{ package_name }}.models.fusion.joint_space import JointSpaceFusion
+from {{ package_name }}.models.heads.linear import LinearHead
+
+
+class SystemOutput(NamedTuple):
+    logits: Tensor  # [batch, num_classes]
+    embedding: Tensor  # [batch, embed_dim]
+    modality_embeddings: Tensor  # [batch, modality, embed_dim]
+
+
+class MultimodalSystem(nn.Module):
+    """One encoder per modality, masked fusion and a linear head."""
+
+    def __init__(
+        self,
+        modality_dims: Mapping[str, int],
+        num_classes: int,
+        *,
+        embed_dim: int = 64,
+        hidden_dim: int = 128,
+        fusion: Literal["mean", "gated"] = "gated",
+    ) -> None:
+        super().__init__()
+        self.spec = MultimodalBatchSpec(modality_dims=dict(modality_dims), num_classes=num_classes)
+        self.modalities = tuple(modality_dims)
+        self.encoders = nn.ModuleDict(
+            {name: MLPEncoder(dim, hidden_dim, embed_dim) for name, dim in modality_dims.items()}
+        )
+        self.fusion = JointSpaceFusion(embed_dim, fusion)
+        self.head = LinearHead(embed_dim, num_classes)
+
+    def forward(self, inputs: Mapping[str, Tensor], masks: Mapping[str, Tensor]) -> SystemOutput:
+        self.spec.check(inputs, masks)
+        encoded = [self.encoders[name](inputs[name], masks[name]) for name in self.modalities]
+        embeddings = torch.stack(encoded, dim=1)
+        mask = torch.stack([masks[name] for name in self.modalities], dim=1)
+        fused = self.fusion(embeddings, mask)
+        return SystemOutput(self.head(fused), fused, embeddings)

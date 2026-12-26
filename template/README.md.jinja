@@ -1,0 +1,85 @@
+# {{ project_name }}
+
+{{ description }}
+
+## Setup
+
+You need [uv](https://docs.astral.sh/uv/) and [just](https://just.systems) (`uv tool install rust-just`).
+
+```bash
+just setup       # CPU or Apple Silicon
+just setup-gpu   # NVIDIA GPU on Linux, WSL2 or Windows (CUDA 13.2 wheels)
+```
+
+Then commit `uv.lock`, so that every machine and CI use the same versions.
+
+Do not run a bare `uv sync`: PyTorch comes from the `cpu` or `cuda` extra, so a bare sync removes it. If that happens, run `just setup` or `just setup-gpu` again.
+
+## Everyday commands
+
+| Command | What it does |
+| --- | --- |
+| `just check` | Lint, check formatting and type-check |
+| `just fix` | Fix lint and formatting |
+| `just test` | Run the CPU tests |
+| `just test-gpu` | Run every test, including GPU tests |
+| `just smoke` | Train for two steps end to end |
+| `just evaluate ...` | Compare two prediction files |
+{%- if include_curator %}
+| `just curate` | Build shards and a manifest in `curation/` |
+| `just test-curation` | Test the curation pipeline |
+{%- endif %}
+
+## Train
+
+Choose a hardware profile. There is no default, so a run never lands on the wrong device by accident.
+
+```bash
+uv run python scripts/train.py hardware=mps experiment=exp_001_baseline
+uv run python scripts/train.py hardware=cuda_8gb model.fusion=mean train.max_steps=500
+```
+
+| Profile | Use it for |
+| --- | --- |
+| `cpu_smoke` | Two steps on any machine. It always limits the run to two steps |
+| `mps` | Apple Silicon |
+| `cuda_8gb` | NVIDIA GPU with 8 GB: fp16 and gradient accumulation |
+| `cloud_gpu` | A100 or H100: bf16 and large batches |
+
+Each run writes a folder in `runs/<date>/<time>/`:
+
+- `provenance.json`: git commit, config, lockfile and data hashes, and hardware
+- `metrics.jsonl` and `summary.md`: training log and results
+- `predictions.jsonl`: one score per validation sample
+- `model.pt`: weights
+{% if experiment_tracker == 'wandb' %}
+Weights & Biases logs offline into the same folder and needs no account. Upload a run with `uv run wandb sync <folder>`, or log live with `tracking.mode=online`.
+{% elif experiment_tracker == 'mlflow' %}
+MLflow logs into `mlflow.db` in the same folder. Set `MLFLOW_TRACKING_URI` to use a server.
+{% endif %}
+## Compare two runs
+
+```bash
+just evaluate --baseline-preds runs/A/predictions.jsonl --candidate-preds runs/B/predictions.jsonl
+```
+
+This writes a Markdown table and a JSON file to `reports/eval/`. The paired bootstrap test needs at least 30 samples: below that its p-value is unreliable, so the report shows a warning and never marks the result as significant. Scores must be higher-is-better.
+
+## Use your own data
+
+1. {% if include_curator %}Run `just curate`, or write{% else %}Write{% endif %} Parquet or WebDataset shards to `data/curated/`, in the layout of `write_parquet_shard` in `src/{{ package_name }}/data/datasets.py`.
+2. Commit a manifest to `data/manifests/`. It lists every shard with its SHA-256.
+3. Set `modality_dims` and `num_classes` in `configs/data/multimodal_v1.yaml`.
+4. Train with `data=multimodal_v1`. Changed or missing shards stop the run.
+{% if include_hf_sync %}
+To share shards through the Hugging Face Hub, see `scripts/sync_hf.py`. Uploads are private unless you change `configs/storage/hf_hub.yaml`.
+{% endif %}
+## Update from the template
+
+```bash
+uvx copier update
+```
+
+## License
+
+{{ license }}. See [LICENSE](LICENSE).

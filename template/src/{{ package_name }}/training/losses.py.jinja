@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: {{ license }}
+"""Training losses."""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+from torch.nn import functional as F
+
+
+def alignment_loss(a: Tensor, b: Tensor, both_present: Tensor, temperature: float = 0.07) -> Tensor:
+    """Symmetric InfoNCE between two modalities, over samples that have both.
+
+    Returns 0 when fewer than two samples qualify, because there are no negatives.
+    """
+    if int(both_present.sum()) < 2:
+        return a.new_zeros(())
+    a = F.normalize(a[both_present].float(), dim=-1)
+    b = F.normalize(b[both_present].float(), dim=-1)
+    logits = a @ b.T / temperature
+    labels = torch.arange(len(logits), device=logits.device)
+    return (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels)) / 2
+
+
+def multimodal_loss(
+    logits: Tensor,
+    targets: Tensor,
+    modality_embeddings: Tensor,
+    mask: Tensor,
+    alignment_weight: float = 0.0,
+) -> Tensor:
+    """Cross-entropy, plus optional alignment of the first two modalities."""
+    loss = F.cross_entropy(logits.float(), targets)
+    if alignment_weight > 0 and modality_embeddings.shape[1] >= 2:
+        both = mask[:, 0] & mask[:, 1]
+        first, second = modality_embeddings[:, 0], modality_embeddings[:, 1]
+        loss = loss + alignment_weight * alignment_loss(first, second, both)
+    return loss

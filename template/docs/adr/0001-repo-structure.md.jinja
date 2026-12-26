@@ -1,0 +1,20 @@
+# ADR 0001: Repository structure
+
+- **Status:** Accepted
+
+## Context
+
+Training must work the same on macOS, Linux and CI. Curation tools such as NVIDIA NeMo Curator are Linux-only and pin many packages, which would break that.
+
+## Decision
+
+- Training code is one installable package in `src/`. Scripts stay thin.
+- PyTorch comes from one of two exclusive extras, `cpu` and `cuda`, each tied to its own package index.
+- Curation, if used, is a separate uv project and not a workspace member.
+- Data crosses from curation to training only as immutable shards and a committed manifest with checksums.
+
+## Consequences
+
+- CI installs the small CPU build of PyTorch.
+- A bare `uv sync` removes PyTorch, so everyone uses the `just` recipes.
+- The manifest format exists in both projects and must change in both.

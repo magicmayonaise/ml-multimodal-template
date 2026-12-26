@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: {{ license }}
+"""Shared fixtures."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+
+import pytest
+import torch
+from hypothesis import settings
+
+from {{ package_name }}.data.collators import Batch, collate_multimodal
+from {{ package_name }}.data.datasets import SyntheticMultimodalDataset
+from {{ package_name }}.models.system import MultimodalSystem
+from {{ package_name }}.utils.reproducibility import seed_everything
+
+DIMS = {"image": 32, "text": 16}
+NUM_CLASSES = 4
+
+# Shared CI runners are too uneven for per-example deadlines.
+settings.register_profile("project", deadline=None, max_examples=50)
+settings.load_profile("project")
+
+
+@pytest.fixture(autouse=True)
+def _seeded() -> Iterator[None]:
+    seed_everything(0)
+    yield
+    torch.use_deterministic_algorithms(False)
+
+
+@pytest.fixture
+def dataset() -> SyntheticMultimodalDataset:
+    return SyntheticMultimodalDataset(24, DIMS, NUM_CLASSES, seed=0, missing_prob=0.3)
+
+
+@pytest.fixture
+def micro_batch() -> Batch:
+    """Eight samples with every modality present."""
+    data = SyntheticMultimodalDataset(8, DIMS, NUM_CLASSES, seed=0)
+    return collate_multimodal([data[i] for i in range(8)], DIMS)
+
+
+@pytest.fixture
+def make_model() -> Callable[..., MultimodalSystem]:
+    def make(fusion: str = "gated") -> MultimodalSystem:
+        torch.manual_seed(0)
+        return MultimodalSystem(DIMS, NUM_CLASSES, embed_dim=32, hidden_dim=64, fusion=fusion)
+
+    return make

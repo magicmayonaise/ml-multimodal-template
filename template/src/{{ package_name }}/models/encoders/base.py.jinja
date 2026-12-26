@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: {{ license }}
+"""The encoder interface and a small default encoder."""
+
+from __future__ import annotations
+
+from typing import Protocol, runtime_checkable
+
+from torch import Tensor, nn
+
+
+@runtime_checkable
+class Encoder(Protocol):
+    """Maps one modality to the shared latent space.
+
+    Rows where `mask` is False must return zeros and must not affect gradients.
+    """
+
+    output_dim: int
+
+    def __call__(self, x: Tensor, mask: Tensor) -> Tensor: ...
+
+
+class MLPEncoder(nn.Module):
+    """Two-layer encoder for feature vectors."""
+
+    def __init__(self, input_dim: int, hidden_dim: int, output_dim: int) -> None:
+        super().__init__()
+        self.output_dim = output_dim
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, output_dim),
+            nn.LayerNorm(output_dim),
+        )
+
+    def forward(self, x: Tensor, mask: Tensor) -> Tensor:
+        hidden = ~mask.unsqueeze(-1)
+        # Clean the input too: a NaN in a missing modality would reach the gradients.
+        return self.net(x.masked_fill(hidden, 0.0)).masked_fill(hidden, 0.0)

@@ -1,0 +1,16 @@
+# @package _global_
+# SPDX-License-Identifier: {{ license }}
+# Two steps on CPU. Used by `just smoke` and CI.
+hardware:
+  device: cpu
+  amp: "off"
+  batch_size: 8
+  grad_accum_steps: 1
+  num_workers: 0
+
+train:
+  max_steps: 2
+  log_every: 1
+
+tracking:
+  enabled: false

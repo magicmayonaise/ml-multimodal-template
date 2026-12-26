@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: {{ license }}
+"""Fusion of modality embeddings in one shared space."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+import torch
+from torch import Tensor, nn
+
+
+class JointSpaceFusion(nn.Module):
+    """Average the present modalities, either equally or with learned weights.
+
+    A sample with no modality at all returns zeros.
+    """
+
+    def __init__(self, dim: int, mode: Literal["mean", "gated"] = "gated") -> None:
+        super().__init__()
+        if mode not in ("mean", "gated"):
+            raise ValueError(f"unknown fusion mode: {mode!r}")
+        self.gate = nn.Linear(dim, 1) if mode == "gated" else None
+
+    def forward(self, embeddings: Tensor, mask: Tensor) -> Tensor:
+        """Fuse `[batch, modality, dim]` with a `[batch, modality]` mask into `[batch, dim]`."""
+        scores = torch.zeros_like(embeddings[..., 0])
+        if self.gate is not None:
+            scores = self.gate(embeddings).squeeze(-1)
+        # The minimum keeps softmax finite in fp16 and when every modality is missing.
+        scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
+        weights = scores.softmax(dim=1) * mask
+        return (weights.unsqueeze(-1) * embeddings).sum(dim=1)

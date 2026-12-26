@@ -1,0 +1,30 @@
+# Architecture
+
+```text
+{% if include_curator %}curation/ (offline, own environment)
+{% else %}curation (offline, elsewhere)
+{% endif %}      |
+      |  Parquet or WebDataset shards + data/manifests/<name>.json
+      v
+data/datasets.py --> data/collators.py --> models/system.py --> training/loop.py
+  verify SHA-256       zero-fill, mask       encode, fuse,        AMP, accumulation,
+                                             classify             provenance
+                                                                       |
+                                                                       v
+                                                runs/<date>/<time>/predictions.jsonl
+                                                                       |
+                                                                       v
+                                                scripts/evaluate.py --> reports/eval/
+```
+
+## Model
+
+Each modality has an encoder that maps it to a shared dimension. Fusion averages the modalities that are present, equally (`mean`) or with learned weights (`gated`). A linear head produces class logits.
+
+Every batch carries one boolean mask per modality. Encoders clear masked rows before and after the network, so the content of a missing modality cannot affect outputs or gradients.
+
+To add a modality, add it to `modality_dims` in the data config. To use a different encoder, implement the `Encoder` protocol and register it in `MultimodalSystem`.
+
+## Reproducibility
+
+`seed_everything` seeds every generator and turns on deterministic algorithms. Two CPU runs with the same seed on the same machine give identical weights. Different hardware or PyTorch versions can still differ, which is why `provenance.json` records both.

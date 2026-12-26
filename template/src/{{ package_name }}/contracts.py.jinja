@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: {{ license }}
+"""Contracts for the data that crosses from curation to training."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Literal, Self
+
+import pandas as pd
+import pandera.pandas as pa
+from pandera.typing.pandas import Series
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    field_validator,
+    model_validator,
+)
+from torch import Tensor
+
+SPLITS = ("train", "val", "test")
+Split = Literal["train", "val", "test"]
+Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class _Contract(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ShardEntry(_Contract):
+    """One immutable data file."""
+
+    path: str
+    split: Split
+    format: Literal["parquet", "webdataset"]
+    num_samples: PositiveInt
+    sha256: Sha256
+
+    @field_validator("path")
+    @classmethod
+    def _path_stays_inside_root(cls, value: str) -> str:
+        path = PurePosixPath(value)
+        if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in value:
+            raise ValueError(f"shard path must be relative, with forward slashes: {value!r}")
+        if ":" in path.parts[0]:
+            raise ValueError(f"shard path must not contain a drive or URL scheme: {value!r}")
+        return value
+
+
+class DatasetManifest(_Contract):
+    """A versioned list of shards. Manifests are committed; shards are not."""
+
+    schema_version: Literal[1] = 1
+    name: Annotated[str, Field(min_length=1)]
+    version: Annotated[str, Field(min_length=1)]
+    created_at: AwareDatetime
+    modality_dims: Annotated[dict[str, PositiveInt], Field(min_length=1)]
+    shards: Annotated[tuple[ShardEntry, ...], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def _shard_paths_are_unique(self) -> Self:
+        paths = [shard.path for shard in self.shards]
+        if len(paths) != len(set(paths)):
+            raise ValueError("manifest lists the same shard path more than once")
+        return self
+
+    @classmethod
+    def load(cls, path: Path) -> Self:
+        return cls.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(self.model_dump(mode="json"), indent=2, sort_keys=True)
+        path.write_text(text + "\n", encoding="utf-8", newline="\n")
+
+
+class MultimodalBatchSpec(_Contract):
+    """The tensor shapes a model expects."""
+
+    modality_dims: Annotated[dict[str, PositiveInt], Field(min_length=1)]
+    num_classes: Annotated[int, Field(ge=2)]
+
+    def check(
+        self,
+        inputs: Mapping[str, Tensor],
+        masks: Mapping[str, Tensor],
+        targets: Tensor | None = None,
+    ) -> int:
+        """Raise ValueError if a batch breaks the contract. Return the batch size."""
+        expected = set(self.modality_dims)
+        if set(inputs) != expected or set(masks) != expected:
+            raise ValueError(
+                f"expected modalities {sorted(expected)}, "
+                f"got inputs {sorted(inputs)} and masks {sorted(masks)}"
+            )
+        batch_size = next(iter(inputs.values())).shape[0]
+        for name, dim in self.modality_dims.items():
+            if tuple(inputs[name].shape) != (batch_size, dim):
+                raise ValueError(
+                    f"{name}: expected shape {(batch_size, dim)}, got {tuple(inputs[name].shape)}"
+                )
+            if tuple(masks[name].shape) != (batch_size,) or str(masks[name].dtype) != "torch.bool":
+                raise ValueError(f"{name}: mask must be boolean with shape {(batch_size,)}")
+        if targets is not None:
+            if tuple(targets.shape) != (batch_size,):
+                raise ValueError(f"targets: expected shape {(batch_size,)}")
+            if batch_size and not 0 <= int(targets.min()) <= int(targets.max()) < self.num_classes:
+                raise ValueError(f"targets must be in [0, {self.num_classes})")
+        return batch_size
+
+
+class SampleTable(pa.DataFrameModel):
+    """One row per sample. Rename the `has_*` columns to match your modalities."""
+
+    sample_id: Series[str] = pa.Field(nullable=False, str_length={"min_value": 1})
+    split: Series[str] = pa.Field(nullable=False, isin=list(SPLITS))
+    has_image: Series[bool] = pa.Field(nullable=False)
+    has_text: Series[bool] = pa.Field(nullable=False)
+    target: Series[int] = pa.Field(nullable=False, ge=0)
+
+    class Config(pa.DataFrameModel.Config):
+        strict = False
+
+    @pa.dataframe_check(error="every sample needs at least one modality")
+    @classmethod
+    def _has_a_modality(cls, df: pd.DataFrame) -> pd.Series:
+        return df["has_image"] | df["has_text"]
+
+
+def validate_sample_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Validate a sample table and report every problem at once."""
+    return SampleTable.to_schema().validate(df, lazy=True)
