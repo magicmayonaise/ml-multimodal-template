@@ -31,7 +31,7 @@ Run `just test-gpu` as well if you change the training loop and a GPU is availab
 
 ## Rules
 
-- **Dependencies:** use `uv sync --extra cpu --group dev` or `--extra cuda`, never both and never a bare `uv sync`, which removes PyTorch. Do not use `UV_EXTRA_INDEX_URL`.
+- **Dependencies:** install with `just setup` or `just setup-gpu`. Never combine the `cpu` and `cuda` extras, and never run a bare `uv sync`, which removes PyTorch. Do not use `UV_EXTRA_INDEX_URL`.
 - **Offline and online code:** code in `src/` must not import `nemo_curator` or `ray`. Ruff enforces this. Data reaches training only as shards plus a manifest in `data/manifests/`.
 {%- if include_curator %}
 - **Curation:** run it with `just curate`. Do not add `[tool.uv.workspace]`: it would break `uv sync` on macOS.

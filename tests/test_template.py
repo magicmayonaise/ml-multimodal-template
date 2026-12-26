@@ -80,6 +80,13 @@ def test_optional_modules(tmp_path: Path, enabled: tuple[str, ...]) -> None:
     for name, paths in OPTIONAL_PATHS.items():
         for path in paths:
             assert (project / path).exists() == (name in enabled), path
+    # Without the edge extra, the ONNX export test is skipped.
+    for path in ("justfile", ".github/workflows/ci.yml"):
+        text = (project / path).read_text(encoding="utf-8")
+        syncs = [line for line in text.splitlines() if "uv sync" in line]
+        assert syncs, path
+        for line in syncs:
+            assert ("--extra edge" in line) == ("include_edge_deploy" in enabled), line
     assert (project / ".copier-answers.yml").is_file()
     assert (project / "data" / "manifests" / ".gitkeep").is_file()
     lint(project)
@@ -255,7 +262,7 @@ def test_minimal_project_works(tmp_path: Path) -> None:
 @pytest.mark.e2e
 def test_full_project_works(tmp_path: Path) -> None:
     project = render(tmp_path / "p", **FULL, experiment_tracker="mlflow")
-    run(project, "uv", "sync", "--extra", "cpu", "--extra", "edge", "--group", "dev")
+    run(project, "just", "setup")
     check_torch_build(project)
     run(project, "just", "check")
     assert "skipped" not in run(project, "just", "test").splitlines()[-1]

@@ -10,12 +10,12 @@ setup: setup-cpu
 
 # Install for CPU or Apple Silicon
 setup-cpu: _git
-    uv sync --extra cpu --group dev
+    uv sync --extra cpu{% if include_edge_deploy %} --extra edge{% endif %} --group dev
     uv run pre-commit install
 
 # Install for an NVIDIA GPU (Linux, WSL2 or Windows)
 setup-gpu: _git
-    uv sync --extra cuda --group dev
+    uv sync --extra cuda{% if include_edge_deploy %} --extra edge{% endif %} --group dev
     uv run pre-commit install
 
 # pre-commit needs a repository; `git init` leaves an existing one unchanged.

@@ -4,9 +4,7 @@ How to take a trained model from this repository to a microcontroller or another
 
 ## 1. Export to ONNX
 
-```bash
-uv sync --extra cpu --extra edge --group dev
-```
+`just setup` and `just setup-gpu` install the ONNX packages.
 
 Call `export_onnx` from `{{ package_name }}.eval.export`. The graph has a fixed batch size. Its inputs are one feature tensor and then one boolean mask per modality. A test checks that ONNX Runtime matches PyTorch.
 
