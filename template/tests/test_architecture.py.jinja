@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: {{ license }}
+"""Repository rules: file names, license headers, and configs that match their contract."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+from hydra import compose, initialize_config_dir
+from hydra.errors import ConfigCompositionException
+from omegaconf import MissingMandatoryValue, OmegaConf
+from pydantic import ValidationError
+
+from {{ package_name }}.contracts import RunConfig
+
+pytestmark = pytest.mark.unit
+ROOT = Path(__file__).resolve().parents[1]
+CONFIGS = ROOT / "configs"
+CODE = [path for folder in ("src", "scripts") for path in sorted((ROOT / folder).rglob("*.py"))]
+CHOICES = [
+    f"{group.name}={file.stem}"
+    for group in sorted(CONFIGS.iterdir())
+    if group.is_dir()
+    for file in sorted(group.glob("*.yaml"))
+]
+
+
+def load(*overrides: str) -> RunConfig:
+    with initialize_config_dir(str(CONFIGS), version_base="1.3"):
+        cfg = compose("train", overrides=list(overrides))
+    raw = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
+    return RunConfig.model_validate(raw)
+
+
+@pytest.mark.parametrize("choice", CHOICES)
+def test_every_config_file_is_valid(choice: str) -> None:
+    hardware = [] if choice.startswith("hardware=") else ["hardware=cpu_smoke"]
+    load(*hardware, choice)
+
+
+def test_config_mistakes_are_errors() -> None:
+    with pytest.raises(ConfigCompositionException):
+        load("hardware=cpu_smoke", "train.max_stps=5")
+    with pytest.raises(ValidationError, match="trian"):
+        load("hardware=cpu_smoke", "+trian.max_steps=5")
+    with pytest.raises(MissingMandatoryValue):
+        load("hardware=cpu_smoke", "data=multimodal_v1", "data.root='???'")
+    with pytest.raises(ValidationError, match="learning_rate"):
+        load("hardware=cpu_smoke", "train.learning_rate=-1")
+
+
+def test_python_files_have_a_license_header_and_a_snake_case_name() -> None:
+    header = "# SPDX-License-Identifier: {{ license }}"
+    assert not [str(p) for p in CODE if p.read_text(encoding="utf-8").split("\n")[0] != header]
+    assert not [p.name for p in CODE if not re.fullmatch(r"[a-z0-9_]+\.py", p.name)]
+
+
+def test_decision_records_are_numbered() -> None:
+    names = [path.name for path in (ROOT / "docs" / "adr").glob("*.md")]
+    assert not [name for name in names if not re.fullmatch(r"\d{4}-[a-z0-9-]+\.md", name)]
+
+
+def test_no_stray_files_in_the_root() -> None:
+    patterns = ("TASK-*.md", "*.py", "*:Zone.Identifier")
+    assert not [path.name for pattern in patterns for path in ROOT.glob(pattern)]

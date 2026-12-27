@@ -8,7 +8,7 @@ name = "{{ project_slug }}"
 version = "0.1.0"
 description = {{ description | to_json(ensure_ascii=False) }}
 readme = "README.md"
-requires-python = ">={{ python_version }}"
+requires-python = ">={{ python_version }},<3.15"
 license = "{{ license }}"
 license-files = ["LICENSE"]
 authors = [{ name = {{ author_name | to_json(ensure_ascii=False) }} }]
@@ -27,14 +27,17 @@ dependencies = [
   "pandera[pandas]>=0.24",
   "pyarrow>=17",
   "pydantic>=2.8",
+  "scipy>=1.14",
 {%- if experiment_tracker == 'wandb' %}
   "wandb>=0.19",
 {%- endif %}
 ]
 
 [project.optional-dependencies]
-cpu = ["torch>=2.5"]
-cuda = ["torch>=2.5"]
+# Capped, so that CPU, CUDA and macOS always lock the same version: a CUDA index that
+# stops at an older release then fails to lock instead of silently lagging behind.
+cpu = ["torch>=2.16,<2.17", "torchvision>=0.29"]
+cuda = ["torch>=2.16,<2.17", "torchvision>=0.29"]
 {%- if include_edge_deploy %}
 edge = ["onnx>=1.17", "onnxruntime>=1.20", "onnxscript>=0.3"]
 {%- endif %}
@@ -46,6 +49,7 @@ Repository = "https://github.com/{{ github_username }}/{{ project_slug }}"
 dev = [
   "basedpyright>=1.30",
   "hypothesis>=6.120",
+  "import-linter>=2.18",
   "nbstripout>=0.8",
   "pandas-stubs>=2.2",
   "pre-commit>=4.0",
@@ -59,6 +63,13 @@ packages = ["src/{{ package_name }}"]
 # Install exactly one of `--extra cpu` or `--extra cuda`. A bare `uv sync` removes torch.
 [tool.uv]
 conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
+# Only the machines this project runs on. Otherwise uv also has to solve for PyPy and
+# Windows on ARM, which PyTorch's CUDA packages do not support.
+environments = [
+  "sys_platform == 'linux' and platform_machine == 'x86_64' and implementation_name == 'cpython'",
+  "sys_platform == 'darwin' and platform_machine == 'arm64' and implementation_name == 'cpython'",
+  "sys_platform == 'win32' and platform_machine == 'AMD64' and implementation_name == 'cpython'",
+]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -73,6 +84,11 @@ explicit = true
 # macOS matches neither marker, so it gets the regular PyPI wheel with MPS support.
 [tool.uv.sources]
 torch = [
+  { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
+  { index = "pytorch-cu132", extra = "cuda", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+# From another index than torch, torchvision installs but crashes on import.
+torchvision = [
   { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
   { index = "pytorch-cu132", extra = "cuda", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
@@ -100,6 +116,8 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251"]
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "nemo_curator".msg = "Curation code lives in curation/. Exchange data through shards and manifests."
 "ray".msg = "Curation code lives in curation/. Exchange data through shards and manifests."
+"pickle".msg = "Loading a pickle can run code. Use safetensors, Parquet or JSON."
+"torch.load".msg = "Use load_checkpoint from {{ package_name }}.utils.checkpoint."
 
 [tool.basedpyright]
 include = ["src"]
@@ -110,3 +128,17 @@ reportMissingTypeArgument = "error"
 reportUnnecessaryTypeIgnoreComment = "error"
 reportUnusedImport = "error"
 reportUnusedVariable = "error"
+
+[tool.importlinter]
+root_package = "{{ package_name }}"
+
+[[tool.importlinter.contracts]]
+name = "Layers"
+type = "layers"
+containers = ["{{ package_name }}"]
+exhaustive = true
+layers = ["training", "eval", "models", "data", "contracts", "utils"]
+broken_contract_guidance = """
+A layer may import only the layers after it: training, eval, models, data, contracts, utils.
+eval must not import training. Add every new top-level module to this list.
+"""

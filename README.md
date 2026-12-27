@@ -12,19 +12,19 @@ You need [uv](https://docs.astral.sh/uv/) and [just](https://just.systems) (`uv 
 uvx copier copy gh:magicmayonaise/ml-multimodal-template my-project
 cd my-project
 just setup       # or `just setup-gpu` for an NVIDIA GPU
-just check
-just test
-just smoke
+just ci          # check, test, and train two small models
 ```
 
 ## What you get
 
 - A small working multimodal model that handles missing modalities, with a training loop that supports fp16, bf16 and gradient accumulation.
 - PyTorch from exclusive `cpu` and `cuda` extras, so CI never downloads CUDA wheels.
-- Data contracts: checksummed manifests, plus schema, duplicate and split-leakage checks.
-- Bit-exact reproducibility tests on the CPU, and a `provenance.json` for every run.
-- A paired bootstrap test for comparing two models. It refuses to call results on fewer than 30 samples significant.
-- Ruff, basedpyright, pre-commit, gitleaks, property-based tests and an overfit-one-batch test.
+- A paired significance test that treats the animal, patient or video as the independent unit, not the single frame. It says so when a result rests on few or skewed groups.
+- Data contracts: checksummed manifests, a license check, and leakage checks by ID, group and content.
+- A trivial baseline, and one command that trains it and the model and compares them.
+- Bit-exact reproducibility tests on the CPU, exact resume from a checkpoint, and a `provenance.json` for every run.
+- Configuration that is validated before a run starts, so a misspelled option is an error.
+- Ruff, basedpyright, import-linter, pre-commit, gitleaks, property-based tests and an overfit-one-batch test.
 
 ## Options
 
@@ -40,6 +40,10 @@ just smoke
 The curation pipeline is a working stub on synthetic records. It shows the data contract from curation to training; you add the NeMo Curator stages.
 
 ## Update a project
+
+> **From a version without `group_id`:** shards and manifests now use schema version 2. Add a `group_id` column to your shards, set `schema_version` to 2 and add `data/manifests/licenses.yaml`. In your own configs, replace `deterministic: true` with `determinism: strict`.
+
+> Switching an option off deletes its files, including your edits to them.
 
 Commit your work, then run this in the project to get template changes or to switch an option on or off:
 

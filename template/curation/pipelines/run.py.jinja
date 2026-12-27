@@ -37,13 +37,19 @@ def load_records(cfg: Record) -> list[Record]:
     records: list[Record] = []
     for index in range(source["num_records"]):
         target = int(rng.integers(source["num_classes"]))
-        record: Record = {"sample_id": f"sample-{index:06d}", "target": target}
+        group = index // source["records_per_group"]
+        record: Record = {
+            "sample_id": f"sample-{index:06d}",
+            "group_id": f"group-{group:05d}",
+            "target": target,
+        }
         for name, dim in dims.items():
             features = prototypes[name][target] + 0.5 * rng.normal(size=dim)
             record[name] = features.astype(np.float32).tolist() if rng.random() > 0.15 else None
         records.append(record)
     records.append({**records[0], "sample_id": "copy-of-0"})
     records.append({**records[1], "sample_id": "no-target", "target": None})
+    records.append({**records[2], "sample_id": "no-group", "group_id": None})
     return records
 
 
@@ -55,6 +61,8 @@ def filter_records(records: Sequence[Record], modalities: Sequence[str]) -> tupl
     for record in records:
         if record["target"] is None:
             dropped["missing_target"] += 1
+        elif not record["group_id"]:
+            dropped["missing_group"] += 1
         elif all(record[name] is None for name in modalities):
             dropped["no_modality"] += 1
         elif (key := content_hash(record, modalities)) in seen:
@@ -70,9 +78,13 @@ def content_hash(record: Record, modalities: Sequence[str]) -> str:
     return hashlib.sha256(content.encode()).hexdigest()
 
 
-def assign_split(record: Record, modalities: Sequence[str], splits: dict[str, float]) -> str:
-    """Split by content hash, so a sample keeps its split when the dataset grows."""
-    position = int(content_hash(record, modalities)[:8], 16) / 2**32
+def assign_split(record: Record, splits: dict[str, float]) -> str:
+    """Split by a hash of the group, so an animal, session or video is never in two splits.
+
+    A group also keeps its split when the dataset grows.
+    """
+    digest = hashlib.sha256(record["group_id"].encode()).hexdigest()
+    position = int(digest[:8], 16) / 2**32
     total = sum(splits.values())
     edge = 0.0
     for name, share in splits.items():
@@ -86,6 +98,7 @@ def write_shard(records: Sequence[Record], path: Path, modalities: Sequence[str]
     """Write one Parquet shard and return its SHA-256."""
     columns = {
         "sample_id": pa.array([r["sample_id"] for r in records], pa.string()),
+        "group_id": pa.array([r["group_id"] for r in records], pa.string()),
         "target": pa.array([r["target"] for r in records], pa.int64()),
     }
     for name in modalities:
@@ -115,7 +128,7 @@ def run(cfg: Record) -> Record:
 
     by_split: dict[str, list[Record]] = {name: [] for name in cfg["splits"]}
     for record in kept:
-        by_split[assign_split(record, modalities, cfg["splits"])].append(record)
+        by_split[assign_split(record, cfg["splits"])].append(record)
 
     shards: list[Record] = []
     size = cfg["shard_size"]
@@ -136,7 +149,7 @@ def run(cfg: Record) -> Record:
 
     # This must match DatasetManifest in the training package.
     manifest: Record = {
-        "schema_version": 1,
+        "schema_version": 2,
         "name": cfg["name"],
         "version": cfg["version"],
         "created_at": datetime.now(UTC).isoformat(),
@@ -149,6 +162,7 @@ def run(cfg: Record) -> Record:
         "kept": len(kept),
         "dropped": dict(dropped),
         "splits": {split: len(rows) for split, rows in by_split.items()},
+        "groups": {split: len({r["group_id"] for r in rows}) for split, rows in by_split.items()},
     }
     write_json(report, output["report_dir"] / f"{cfg['name']}.json")
     print(json.dumps(report, indent=2))

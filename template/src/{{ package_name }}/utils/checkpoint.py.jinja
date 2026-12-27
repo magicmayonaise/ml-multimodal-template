@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: {{ license }}
+"""Save and resume training. The only module that may call `torch.load`."""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy as np
+import torch
+
+
+class Stateful(Protocol):
+    def state_dict(self) -> dict[str, Any]: ...
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> Any: ...
+
+
+def save_checkpoint(
+    path: Path,
+    parts: Mapping[str, Stateful],
+    generators: Mapping[str, torch.Generator],
+    extra: Mapping[str, Any],
+) -> None:
+    """Write everything that training needs to continue. `extra` holds plain values only."""
+    kind, keys, position, has_gauss, cached = np.random.get_state(legacy=True)
+    state = {
+        "parts": {name: part.state_dict() for name, part in parts.items()},
+        "generators": {name: generator.get_state() for name, generator in generators.items()},
+        "extra": dict(extra),
+        "rng": {
+            "python": random.getstate(),
+            # As a list, because `weights_only=True` refuses NumPy arrays.
+            "numpy": (kind, np.asarray(keys).tolist(), position, has_gauss, cached),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "mps": torch.mps.get_rng_state() if torch.backends.mps.is_available() else None,
+        },
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    torch.save(state, temporary)
+    temporary.replace(path)  # atomic: an interrupted save keeps the previous checkpoint
+
+
+def load_checkpoint(
+    path: Path, parts: Mapping[str, Stateful], generators: Mapping[str, torch.Generator]
+) -> dict[str, Any]:
+    """Restore every part and every random generator in place. Return `extra`."""
+    state = torch.load(path, map_location="cpu", weights_only=True)  # noqa: TID251
+    if state["parts"].keys() != parts.keys():
+        raise ValueError(f"{path} holds {sorted(state['parts'])}, expected {sorted(parts)}")
+    for name, part in parts.items():
+        part.load_state_dict(state["parts"][name])
+    for name, generator in generators.items():
+        generator.set_state(state["generators"][name])
+    rng = state["rng"]
+    random.setstate(rng["python"])
+    kind, keys, position, has_gauss, cached = rng["numpy"]
+    np.random.set_state((kind, np.array(keys, dtype=np.uint32), position, has_gauss, cached))
+    torch.set_rng_state(rng["torch"])
+    if rng["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(rng["cuda"])
+    if rng["mps"] is not None and torch.backends.mps.is_available():
+        torch.mps.set_rng_state(rng["mps"])
+    return state["extra"]

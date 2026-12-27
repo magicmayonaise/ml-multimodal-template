@@ -15,6 +15,8 @@ import wandb
 import mlflow
 {%- endif %}
 
+from {{ package_name }}.contracts import TrackingSettings
+
 
 class Callback(Protocol):
     """Receives metrics during a run and a summary at the end."""
@@ -31,6 +33,8 @@ class LocalLogger:
         run_dir.mkdir(parents=True, exist_ok=True)
         self.metrics_path = run_dir / "metrics.jsonl"
         self.summary_path = run_dir / "summary.md"
+        # A fixed run folder, such as the one of `just smoke`, must not collect old steps.
+        self.metrics_path.unlink(missing_ok=True)
 
     def on_step(self, step: int, metrics: Mapping[str, float]) -> None:
         with self.metrics_path.open("a", encoding="utf-8", newline="\n") as file:
@@ -85,20 +89,20 @@ class MlflowLogger:
 
 
 def build_callbacks(
-    tracking: Mapping[str, Any], run_dir: Path, config: dict[str, Any]
+    tracking: TrackingSettings, run_dir: Path, config: dict[str, Any]
 ) -> list[Callback]:
     """Create the local logger and, if enabled, the configured tracker."""
     callbacks: list[Callback] = [LocalLogger(run_dir)]
-    backend = tracking["backend"]
-    if not tracking["enabled"] or backend == "local":
+    backend = tracking.backend
+    if not tracking.enabled or backend == "local":
         return callbacks
 {%- if experiment_tracker == 'wandb' %}
     if backend == "wandb":
-        callbacks.append(WandbLogger(tracking["project"], run_dir, config, tracking["mode"]))
+        callbacks.append(WandbLogger(tracking.project, run_dir, config, tracking.mode))
         return callbacks
 {%- elif experiment_tracker == 'mlflow' %}
     if backend == "mlflow":
-        callbacks.append(MlflowLogger(tracking["project"], run_dir, config))
+        callbacks.append(MlflowLogger(tracking.project, run_dir, config))
         return callbacks
 {%- endif %}
     raise ValueError(f"tracking backend {backend!r} is not part of this project")

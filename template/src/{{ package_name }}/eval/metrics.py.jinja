@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: {{ license }}
-"""Text and classification metrics, and a paired bootstrap significance test."""
+"""Text and classification metrics. The significance test is in significance.py."""
 
 from __future__ import annotations
 
@@ -7,20 +7,8 @@ import math
 import re
 import string
 from collections import Counter
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Hashable, Sequence
 from typing import Any, Literal, TypedDict
-
-import numpy as np
-import numpy.typing as npt
-from pydantic import BaseModel, ConfigDict
-
-FloatArray = npt.NDArray[np.float64]
-Alternative = Literal["two-sided", "greater"]
-
-# Below this size the bootstrap p-value reports far more false positives than alpha:
-# about 16% at n=5 and 11% at n=10 for alpha=0.05 with normally distributed differences.
-MIN_BOOTSTRAP_SAMPLES = 30
-
 
 # --- Text ---
 
@@ -169,150 +157,6 @@ def classification_metrics(
 
 def _ratio(numerator: int, denominator: int) -> float:
     return numerator / denominator if denominator else 0.0
-
-
-# --- Paired bootstrap ---
-
-
-class BootstrapResult(BaseModel):
-    """`warning` is set when the sample is too small for the p-value to be trusted."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    metric_name: str
-    baseline_mean: float
-    candidate_mean: float
-    observed_delta: float
-    ci_low: float
-    ci_high: float
-    p_value: float
-    alpha: float
-    is_significant: bool
-    n_samples: int
-    n_resamples: int
-    seed: int
-    alternative: Alternative
-    warning: str | None = None
-
-
-def paired_bootstrap_test(
-    baseline_scores: npt.ArrayLike,
-    candidate_scores: npt.ArrayLike,
-    *,
-    metric_name: str = "score",
-    n_resamples: int = 10_000,
-    alpha: float = 0.05,
-    seed: int = 42,
-    alternative: Alternative = "two-sided",
-) -> BootstrapResult:
-    """Test whether the candidate's mean per-example score differs from the baseline's.
-
-    The confidence interval is a two-sided percentile interval. The p-value comes from
-    resampling differences that are centered on zero, with add-one smoothing so it is
-    never 0. Results below MIN_BOOTSTRAP_SAMPLES are never marked significant.
-
-    Scores must be per-example values where higher is better.
-    """
-    baseline = np.asarray(baseline_scores, dtype=np.float64)
-    candidate = np.asarray(candidate_scores, dtype=np.float64)
-    if baseline.ndim != 1 or baseline.shape != candidate.shape:
-        raise ValueError(f"scores must be 1-D and paired: {baseline.shape} vs {candidate.shape}")
-    if baseline.size == 0:
-        raise ValueError("scores are empty")
-    if not (np.isfinite(baseline).all() and np.isfinite(candidate).all()):
-        raise ValueError("scores contain NaN or infinity")
-    if n_resamples < 1:
-        raise ValueError("n_resamples must be positive")
-    if not 0 < alpha < 1:
-        raise ValueError("alpha must be between 0 and 1")
-    if alternative not in ("two-sided", "greater"):
-        raise ValueError(f"unknown alternative: {alternative!r}")
-
-    diffs = candidate - baseline
-    n = diffs.size
-    observed = float(np.mean(diffs))
-    delta_boot = _bootstrap_means(diffs, n_resamples, np.random.default_rng(seed))
-    ci_low, ci_high = np.quantile(delta_boot, [alpha / 2, 1 - alpha / 2])
-
-    # Shifting the bootstrap means equals resampling `diffs - observed` with the same draws.
-    null_boot = delta_boot - observed
-    # Rounding must not turn a tie into a miss: ties are common with 0/1 scores.
-    tolerance = 1e-12 * max(1.0, float(np.abs(diffs).max()))
-    if alternative == "two-sided":
-        extreme = int(np.sum(np.abs(null_boot) >= abs(observed) - tolerance))
-    else:
-        extreme = int(np.sum(null_boot >= observed - tolerance))
-    p_value = (extreme + 1) / (n_resamples + 1)
-
-    warning = None
-    if n < MIN_BOOTSTRAP_SAMPLES:
-        warning = (
-            f"only {n} samples: the p-value is unreliable below {MIN_BOOTSTRAP_SAMPLES}, "
-            "so this result is not marked significant"
-        )
-    return BootstrapResult(
-        metric_name=metric_name,
-        baseline_mean=float(np.mean(baseline)),
-        candidate_mean=float(np.mean(candidate)),
-        observed_delta=observed,
-        ci_low=float(ci_low),
-        ci_high=float(ci_high),
-        p_value=p_value,
-        alpha=alpha,
-        is_significant=bool(p_value < alpha) and warning is None,
-        n_samples=n,
-        n_resamples=n_resamples,
-        seed=seed,
-        alternative=alternative,
-        warning=warning,
-    )
-
-
-def _bootstrap_means(values: FloatArray, n_resamples: int, rng: np.random.Generator) -> FloatArray:
-    """Resample in chunks of at most 1,000 rows and about 10 million draws."""
-    chunk = max(1, min(1_000, 10_000_000 // values.size))
-    means = np.empty(n_resamples, dtype=np.float64)
-    for start in range(0, n_resamples, chunk):
-        rows = min(chunk, n_resamples - start)
-        draws = rng.integers(0, values.size, size=(rows, values.size))
-        means[start : start + rows] = values[draws].mean(axis=1)
-    return means
-
-
-def align_paired_scores(
-    baseline_records: Sequence[Mapping[str, Any]],
-    candidate_records: Sequence[Mapping[str, Any]],
-    id_key: str = "sample_id",
-    score_key: str = "score",
-) -> tuple[FloatArray, FloatArray]:
-    """Match two sets of records by ID. The IDs must be unique and identical."""
-    baseline = _scores_by_id(baseline_records, id_key, score_key, "baseline")
-    candidate = _scores_by_id(candidate_records, id_key, score_key, "candidate")
-    missing = sorted(baseline.keys() - candidate.keys(), key=str)
-    extra = sorted(candidate.keys() - baseline.keys(), key=str)
-    if missing or extra:
-        raise ValueError(
-            f"{id_key} values differ: {len(missing)} missing from the candidate {missing[:5]}, "
-            f"{len(extra)} not in the baseline {extra[:5]}"
-        )
-    ids = sorted(baseline, key=str)
-    return (
-        np.array([baseline[i] for i in ids], dtype=np.float64),
-        np.array([candidate[i] for i in ids], dtype=np.float64),
-    )
-
-
-def _scores_by_id(
-    records: Sequence[Mapping[str, Any]], id_key: str, score_key: str, name: str
-) -> dict[Hashable, float]:
-    scores: dict[Hashable, float] = {}
-    for position, record in enumerate(records):
-        if record.get(id_key) is None or record.get(score_key) is None:
-            raise ValueError(f"{name} record {position} needs {id_key!r} and {score_key!r}")
-        if record[id_key] in scores:
-            raise ValueError(f"{name} has a duplicate {id_key}: {record[id_key]!r}")
-        scores[record[id_key]] = float(record[score_key])
-    return scores
 
 
 def _check_paired(a: Sequence[Any], b: Sequence[Any]) -> None:

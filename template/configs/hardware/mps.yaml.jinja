@@ -1,6 +1,8 @@
 # @package _global_
 # SPDX-License-Identifier: {{ license }}
-# Apple Silicon.
+# Apple Silicon. `strict` would stop models with nn.Embedding: see docs/architecture.md.
+determinism: warn
+
 hardware:
   device: mps
   amp: "off"

@@ -54,7 +54,7 @@ def run(cwd: Path, *command: str, ok: bool = True) -> str:
 
 
 def train(project: Path, *overrides: str) -> str:
-    return run(project, "uv", "run", "python", "scripts/train.py", *overrides)
+    return run(project, "uv", "run", "--no-sync", "python", "scripts/train.py", *overrides)
 
 
 def render(dst: Path, src: Path = ROOT, **answers: object) -> Path:
@@ -114,7 +114,7 @@ def test_answers_render_valid_files(tmp_path: Path, answers: dict[str, str]) -> 
         assert "\r" not in text, path
         assert not text or (text.endswith("\n") and not text.endswith("\n\n")), path
         # GitHub Actions and just use double braces too. Nothing else may be left over.
-        leftover = re.sub(r"\$\{\{.*?\}\}|\{\{ ARGS \}\}", "", text)
+        leftover = re.sub(r"\$\{\{.*?\}\}|\{\{ ARGS \}\}|\{\{ if path_exists.*\}\}", "", text)
         assert "{{" not in leftover and "{%" not in leftover, path
         if path.suffix == ".toml":
             tomllib.loads(text)
@@ -160,6 +160,10 @@ def test_torch_index_isolation(tmp_path: Path) -> None:
     assert uv["conflicts"] == [[{"extra": "cpu"}, {"extra": "cuda"}]]
     assert all(index["explicit"] and "[" not in index["url"] for index in uv["index"])
     assert not any(d.startswith("torch") for d in metadata["project"]["dependencies"])
+    extras = metadata["project"]["optional-dependencies"]
+    assert extras["cpu"] == extras["cuda"]
+    assert "<" in extras["cpu"][0], "without a cap, a dead index lags behind silently"
+    assert uv["sources"]["torch"] == uv["sources"]["torchvision"]
     assert not (project / "uv.lock").exists()
 
 
@@ -206,8 +210,38 @@ def test_update_applies_template_changes(tmp_path: Path) -> None:
     assert answers["include_hf_sync"] is True
 
 
+def check_one_torch_version(project: Path) -> None:
+    """CPU, CUDA and macOS must run the same release, or results stop being comparable."""
+    lock = tomllib.loads((project / "uv.lock").read_text(encoding="utf-8"))
+    versions = {p["version"].split("+")[0] for p in lock["package"] if p["name"] == "torch"}
+    assert len(versions) == 1, versions
+
+
+def check_that_gates_can_fail(project: Path) -> None:
+    """Plant one mistake at a time. Each has to fail for its own reason, and only then."""
+    package = project / "src" / "aule_multimodal"
+    tests = ("uv", "run", "--no-sync", "pytest", "-q", "tests/test_architecture.py")
+    layers = ("uv", "run", "--no-sync", "lint-imports", "--no-logo")
+    upward = "\nfrom aule_multimodal.training import losses  # noqa: E402, F401\n"
+    mistakes = [
+        (package / "models" / "system.py", upward, layers, "not allowed to import"),
+        (package / "extra.py", "", layers, "extra"),
+        (project / "configs/hardware/mps.yaml", "\nspeling: 1\n", tests, "speling"),
+        (project / "TASK-stray.md", "x\n", tests, "TASK-stray.md"),
+    ]
+    run(project, *tests)
+    run(project, *layers)
+    for path, text, command, reason in mistakes:
+        original = path.read_text(encoding="utf-8") if path.exists() else None
+        path.write_text((original or "") + text, encoding="utf-8")
+        assert reason in run(project, *command, ok=False)
+        path.write_text(original, encoding="utf-8") if original is not None else path.unlink()
+
+
 def check_torch_build(project: Path) -> None:
-    version = run(project, "uv", "run", "python", "-c", "import torch; print(torch.__version__)")
+    version = run(
+        project, "uv", "run", "--no-sync", "python", "-c", "import torch; print(torch.__version__)"
+    )
     if sys.platform != "darwin":
         assert "+cpu" in version
 
@@ -221,9 +255,21 @@ def test_minimal_project_works(tmp_path: Path) -> None:
     project = render(tmp_path / "p", **MINIMAL)
     run(project, "just", "setup")  # also proves that setup works before `git init`
     check_torch_build(project)
-    run(project, "just", "check")
-    run(project, "just", "test")
-    run(project, "just", "smoke")
+    check_one_torch_version(project)
+    run(project, "just", "ci")  # check, test and smoke, exactly as in the generated CI
+    check_that_gates_can_fail(project)
+
+    # The smoke run compares the model with the trivial baseline.
+    smoke = (project / "runs" / "smoke" / "report.md").read_text(encoding="utf-8")
+    assert "Samples: 64, in 16 independent groups" in smoke
+    assert "macro_f1" in smoke
+
+    # CI refuses a lockfile that does not match pyproject.toml.
+    pyproject = project / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    pyproject.write_text(text.replace('"scipy>=1.14"', '"scipy>=1.15"'), encoding="utf-8")
+    assert "lockfile" in run(project, "uv", "sync", "--locked", "--extra", "cpu", ok=False)
+    pyproject.write_text(text, encoding="utf-8")
 
     provenance = json.loads((newest_run(project) / "provenance.json").read_text(encoding="utf-8"))
     assert provenance["config"]["train"]["max_steps"] == 2
@@ -232,31 +278,43 @@ def test_minimal_project_works(tmp_path: Path) -> None:
 
     # The default tracker works without an account.
     train(project, "hardware=cpu_smoke", "tracking.enabled=true")
-    assert list(newest_run(project).glob("wandb/offline-run-*"))
+    newest = newest_run(project)
+    assert list(newest.glob("wandb/offline-run-*"))
+
+    # An interrupted run continues from its checkpoint.
+    resume = f"resume={(newest / 'checkpoint.pt').relative_to(project).as_posix()}"
+    profile = ("hardware=mps", "hardware.device=cpu", "hardware.batch_size=8")
+    output = train(project, *profile, "train.max_steps=4", "tracking.enabled=false", resume)
+    assert "steps: 4" in output
 
     # A forgotten hardware profile is an error, not a silent two-step run.
-    message = run(project, "uv", "run", "python", "scripts/train.py", ok=False)
+    message = run(project, "uv", "run", "--no-sync", "python", "scripts/train.py", ok=False)
     assert "hardware" in message and "cpu_smoke" in message
 
     for name, shift in (("a", 0.0), ("b", 0.2)):
-        rows = [{"sample_id": f"s{i}", "accuracy": (i % 7) / 10 + shift} for i in range(50)]
+        rows = [
+            {"sample_id": f"s{i}", "group_id": f"g{i // 2}", "accuracy": (i % 7) / 10 + shift}
+            for i in range(80)
+        ]
         lines = "\n".join(json.dumps(row) for row in rows)
         (tmp_path / f"{name}.jsonl").write_text(lines, encoding="utf-8")
     run(
         project,
-        *("just", "evaluate"),
+        *("just", "evaluate", "--group-col", "group_id"),
         *("--baseline-preds", (tmp_path / "a.jsonl").as_posix()),
         *("--candidate-preds", (tmp_path / "b.jsonl").as_posix()),
     )
     (report,) = (project / "reports" / "eval").glob("*.md")
     text = report.read_text(encoding="utf-8")
-    assert "| Metric | Baseline | Candidate | Observed Δ | 95% CI | p-value | Significant |" in text
-    assert "| accuracy | 0.2940 | 0.4940 | +0.2000 |" in text
-    assert text.rstrip().endswith("| yes |")
+    assert "| 95% CI | p-value | Adjusted p | Significant |" in text
+    assert "Samples: 80, in 40 independent groups" in text
+    (row,) = [line for line in text.splitlines() if line.startswith("| accuracy |")]
+    assert "| +0.2000 |" in row
+    assert row.endswith("| yes |")
     assert json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))["results"]
 
     run(project, "git", "add", "--all")
-    run(project, "uv", "run", "pre-commit", "run", "--all-files")
+    run(project, "uv", "run", "--no-sync", "pre-commit", "run", "--all-files")
 
 
 @pytest.mark.e2e
@@ -270,11 +328,23 @@ def test_full_project_works(tmp_path: Path) -> None:
     # Curation runs in its own environment, and training accepts what it produces.
     run(project, "just", "test-curation")
     run(project, "just", "curate")
-    train(project, "hardware=cpu_smoke", "tracking.enabled=true", "data=multimodal_v1")
+    training = ("hardware=cpu_smoke", "tracking.enabled=true", "data=multimodal_v1")
+    train(project, *training)
     newest = newest_run(project)
     assert (newest / "mlflow.db").is_file()
     provenance = json.loads((newest / "provenance.json").read_text(encoding="utf-8"))
     assert provenance["manifest"]["sha256"]
 
-    push = "uv run python scripts/sync_hf.py push multimodal_v1 --repo-id me/data --dry-run"
+    # Data without a license that allows training stops the run.
+    registry = project / "data" / "manifests" / "licenses.yaml"
+    text = registry.read_text(encoding="utf-8")
+    denied = text.replace("training_allowed: true", "training_allowed: false")
+    registry.write_text(denied, encoding="utf-8")
+    script = ("uv", "run", "--no-sync", "python", "scripts/train.py", *training)
+    assert "may not be used for training" in run(project, *script, ok=False)
+    registry.write_text(text, encoding="utf-8")
+
+    push = (
+        "uv run --no-sync python scripts/sync_hf.py push multimodal_v1 --repo-id me/data --dry-run"
+    )
     assert "would upload manifests/multimodal_v1.json" in run(project, *push.split())

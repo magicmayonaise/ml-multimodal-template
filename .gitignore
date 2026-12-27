@@ -10,3 +10,4 @@ __pycache__/
 *:Zone.Identifier
 CLAUDE.local.md
 .claude/worktrees/
+!template/.env.example

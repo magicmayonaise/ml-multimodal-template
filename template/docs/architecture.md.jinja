@@ -11,7 +11,7 @@ data/datasets.py --> data/collators.py --> models/system.py --> training/loop.py
                                              classify             provenance
                                                                        |
                                                                        v
-                                                runs/<date>/<time>/predictions.jsonl
+                                                runs/<date>/<time>/predictions_val.jsonl
                                                                        |
                                                                        v
                                                 scripts/evaluate.py --> reports/eval/
@@ -25,6 +25,42 @@ Every batch carries one boolean mask per modality. Encoders clear masked rows be
 
 To add a modality, add it to `modality_dims` in the data config. To use a different encoder, implement the `Encoder` protocol and register it in `MultimodalSystem`.
 
+## Import layers
+
+`training` → `eval` → `models` → `data` → `contracts` → `utils`
+
+A module may import only from layers further right. `just check` enforces this with import-linter, and every new top-level module has to be added to the list in `pyproject.toml`.
+
+Training may use code from `eval`, but `eval` never imports `training`. The stricter alternative, two independent packages joined in `scripts/train.py`, needs more wiring for no clear gain.
+
+## Independent groups
+
+Every sample has a `group_id`: the animal, patient, session or video it comes from. Samples of one group resemble each other, so the group is the unit for everything statistical:
+
+- **Splits:** a whole group goes to one split. Training on shards stops if a sample ID, a group or identical content is in two splits.
+- **Significance:** `scripts/evaluate.py` swaps and resamples whole groups. With 10 animals, 50 frames each and no real effect, treating frames as independent gives about 30 to 70% false positives. Using the animal gives 5%.
+
+The test assumes that the differences between two systems are symmetric. When they are strongly skewed it reports too many false positives, and more groups help only slowly:
+
+| Groups | False positives, symmetric differences | False positives, strongly skewed differences |
+| ---: | ---: | ---: |
+| 10 | 5% | 15% |
+| 30 | 5% | 12% |
+| 50 | 5% | 10% |
+| 100 | 5% | 8% |
+
+The report adds a note when there are fewer than 30 groups or when the differences are skewed. Repeat that note wherever you quote the result.
+
+F1 and perplexity are not averages over samples. `paired_test` takes their per-sample counts and recomputes the metric for every resample.
+
 ## Reproducibility
 
-`seed_everything` seeds every generator and turns on deterministic algorithms. Two CPU runs with the same seed on the same machine give identical weights. Different hardware or PyTorch versions can still differ, which is why `provenance.json` records both.
+`seed_everything` seeds every generator. Two CPU runs with the same seed, thread count and machine give identical weights, and so does a run that was resumed from its checkpoint. Different hardware or PyTorch versions can still differ, which is why `provenance.json` records them.
+
+`determinism` is `strict` on the CPU and `warn` in the MPS and CUDA profiles, because `strict` raises an error for operations that have no deterministic version. According to the PyTorch 2.16 documentation, these include:
+
+| Device | Operations | Common in |
+| --- | --- | --- |
+| MPS | Backward pass of `nn.Embedding` and `nn.EmbeddingBag`, `kthvalue`, `index_put` with `accumulate=True` | Sequence models |
+| CUDA | `scatter_reduce` other than sum or mean, weighted `bincount`, `histc` | Graph models |
+| CUDA | `NLLLoss`, backward pass of adaptive average pooling, `grid_sample`, and linear, bicubic or trilinear `interpolate` | Image models |

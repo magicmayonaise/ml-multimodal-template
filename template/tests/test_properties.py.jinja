@@ -17,20 +17,15 @@ from {{ package_name }}.data.collators import (
 )
 from {{ package_name }}.data.datasets import SyntheticMultimodalDataset
 from {{ package_name }}.data.transforms import drop_modalities
-from {{ package_name }}.eval.metrics import (
-    MIN_BOOTSTRAP_SAMPLES,
-    align_paired_scores,
-    corpus_bleu,
-    paired_bootstrap_test,
-    rouge_l_f1,
-    token_f1,
-)
+from {{ package_name }}.eval.metrics import corpus_bleu, rouge_l_f1, token_f1
+from {{ package_name }}.eval.significance import align_records, paired_test
 
 pytestmark = pytest.mark.unit
 
 seeds = st.integers(0, 2**31 - 1)
 score = st.floats(-1e3, 1e3, allow_nan=False)
-score_pairs = st.lists(st.tuples(score, score), min_size=1, max_size=60)
+# Six groups is the smallest number that can reach p < 0.05 in a two-sided test.
+score_pairs = st.lists(st.tuples(score, score), min_size=6, max_size=60)
 text = st.lists(st.sampled_from(["red", "blue", "cat", "dog", "sat"]), max_size=8).map(" ".join)
 
 
@@ -75,38 +70,34 @@ def test_modality_dropout_keeps_one_present_modality(n: int, prob: float, seed: 
 
 
 @given(score_pairs, st.sampled_from(["two-sided", "greater"]), seeds)
-def test_bootstrap_invariants(
+def test_paired_test_invariants(
     pairs: list[tuple[float, float]], alternative: str, seed: int
 ) -> None:
     baseline, candidate = np.array(pairs).T
-    options = {"n_resamples": 200, "seed": seed, "alternative": alternative}
-    result = paired_bootstrap_test(baseline, candidate, **options)
+    options = {"groups": None, "n_resamples": 200, "seed": seed, "alternative": alternative}
+    result = paired_test(baseline, candidate, **options)
     assert 0 < result.p_value <= 1
     assert result.ci_low <= result.ci_high
-    assert result == paired_bootstrap_test(baseline, candidate, **options)
-    if len(pairs) < MIN_BOOTSTRAP_SAMPLES:
-        assert result.warning
-        assert not result.is_significant
-    else:
-        assert result.warning is None
-        assert result.is_significant == (result.p_value < result.alpha)
+    assert result == paired_test(baseline, candidate, **options)
+    assert bool(result.cautions) or len(pairs) >= 30
 
 
-@given(score_pairs)
-def test_two_sided_test_is_symmetric(pairs: list[tuple[float, float]]) -> None:
+@given(score_pairs, seeds)
+def test_exchanging_the_systems_only_changes_the_sign(
+    pairs: list[tuple[float, float]], seed: int
+) -> None:
     a, b = np.array(pairs).T
-    forward = paired_bootstrap_test(a, b, n_resamples=200)
-    backward = paired_bootstrap_test(b, a, n_resamples=200)
-    assert forward.observed_delta == -backward.observed_delta
+    forward = paired_test(a, b, groups=None, n_resamples=200, seed=seed)
+    backward = paired_test(b, a, groups=None, n_resamples=200, seed=seed)
+    assert forward.observed_delta == pytest.approx(-backward.observed_delta)
     assert forward.p_value == backward.p_value
 
 
-@given(st.lists(score, min_size=1, max_size=40))
+@given(st.lists(score, min_size=6, max_size=40))
 def test_identical_scores_are_never_significant(scores: list[float]) -> None:
-    result = paired_bootstrap_test(scores, scores, n_resamples=100)
+    result = paired_test(scores, scores, groups=None, n_resamples=100)
     assert result.observed_delta == 0
     assert result.p_value == 1
-    assert not result.is_significant
 
 
 @given(st.dictionaries(st.text(min_size=1), st.tuples(score, score), min_size=1), st.randoms())
@@ -114,8 +105,8 @@ def test_alignment_ignores_record_order(rows: dict[str, tuple[float, float]], rn
     baseline = [{"sample_id": key, "score": pair[0]} for key, pair in rows.items()]
     candidate = [{"sample_id": key, "score": pair[1]} for key, pair in rows.items()]
     rng.shuffle(candidate)
-    aligned = align_paired_scores(baseline, candidate)
-    assert sorted(zip(*(a.tolist() for a in aligned), strict=True)) == sorted(rows.values())
+    aligned = align_records(baseline, candidate)
+    assert sorted((a["score"], b["score"]) for a, b in aligned) == sorted(rows.values())
 
 
 @given(st.lists(st.tuples(text, text), min_size=1, max_size=6))

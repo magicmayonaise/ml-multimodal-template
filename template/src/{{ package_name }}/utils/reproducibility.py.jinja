@@ -11,27 +11,31 @@ import random
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
 
-from {{ package_name }}.data.manifests import compute_sha256
+from {{ package_name }}.utils.hashing import compute_sha256
 
 
-def seed_everything(seed: int, deterministic: bool = True) -> None:
+def seed_everything(seed: int, determinism: Literal["strict", "warn", "off"] = "strict") -> None:
     """Seed Python, NumPy and PyTorch. Call this before the first CUDA operation.
 
+    `strict` raises on operations that have no deterministic version, `warn` only warns.
+    docs/architecture.md lists them.
+
     PYTHONHASHSEED only affects child processes such as data workers, because the
-    running interpreter read it at startup.
+    running interpreter read it at startup. The justfile sets it for whole runs.
     """
-    os.environ["PYTHONHASHSEED"] = str(seed)
+    deterministic = determinism != "off"
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.use_deterministic_algorithms(deterministic, warn_only=False)
+    torch.use_deterministic_algorithms(deterministic, warn_only=determinism == "warn")
     torch.backends.cudnn.deterministic = deterministic
     torch.backends.cudnn.benchmark = not deterministic
 
@@ -79,6 +83,9 @@ def capture_provenance(
             "gpus": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],
             "mps_available": torch.backends.mps.is_available(),
             "deterministic": torch.are_deterministic_algorithms_enabled(),
+            "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
+            "num_threads": torch.get_num_threads(),
+            "python_hash_seed": os.environ.get("PYTHONHASHSEED"),
             "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
         },
     }

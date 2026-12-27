@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: {{ license }}
+"""The paired test: false-positive rate, groups, direction, corpus metrics and bad input."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from {{ package_name }}.eval.significance import (
+    align_records,
+    classification_statistics,
+    holm_adjust,
+    macro_f1_metric,
+    paired_test,
+    perplexity_metric,
+)
+
+pytestmark = pytest.mark.unit
+EVALUATE = Path(__file__).resolve().parents[1] / "scripts" / "evaluate.py"
+
+
+def test_finds_a_real_difference() -> None:
+    rng = np.random.default_rng(0)
+    baseline = rng.normal(0.5, 0.1, 200)
+    candidate = baseline + rng.normal(0.05, 0.05, 200)
+    result = paired_test(baseline, candidate, groups=None, metric_name="accuracy")
+    assert result.metric_name == "accuracy"
+    assert result.observed_delta == pytest.approx(np.mean(candidate - baseline))
+    assert result.ci_low < result.observed_delta < result.ci_high
+    assert result.p_value == 1 / 10_001  # the smallest possible value, never 0
+    assert result.is_significant
+    assert result.cautions == ()
+
+
+def test_false_positive_rate_is_close_to_alpha() -> None:
+    rng = np.random.default_rng(0)
+    trials = 400
+    results = [
+        paired_test(np.zeros(12), rng.normal(size=12), groups=None, n_resamples=400, seed=i)
+        for i in range(trials)
+    ]
+    assert 0.02 < sum(r.is_significant for r in results) / trials < 0.09
+    assert 0.90 < sum(r.ci_low <= 0 <= r.ci_high for r in results) / trials < 0.98
+
+
+def test_groups_prevent_false_positives() -> None:
+    """Twelve animals, 20 frames each, and no effect: frames of one animal are similar."""
+    rng = np.random.default_rng(1)
+    animals = np.repeat(np.arange(12), 20).tolist()
+    trials = 200
+    hits = {"by animal": 0, "by frame": 0}
+    for i in range(trials):
+        scores = np.repeat(rng.normal(size=12), 20) + rng.normal(size=240)
+        for name, groups in (("by animal", animals), ("by frame", None)):
+            result = paired_test(np.zeros(240), scores, groups=groups, n_resamples=300, seed=i)
+            hits[name] += result.is_significant
+    assert hits["by animal"] / trials < 0.11
+    assert hits["by frame"] / trials > 0.4  # the mistake this design prevents
+
+
+def test_greater_means_better() -> None:
+    rng = np.random.default_rng(2)
+    baseline = rng.normal(3, 0.5, 200)
+    candidate = baseline - rng.normal(0.1, 0.3, 200)  # a lower loss
+    options = {"groups": None, "alternative": "greater"}
+    assert paired_test(baseline, candidate, higher_is_better=False, **options).p_value < 0.01
+    assert paired_test(baseline, candidate, higher_is_better=True, **options).p_value > 0.99
+
+
+def test_perplexity_is_not_a_mean_over_documents() -> None:
+    tokens = np.array([20.0] * 6 + [500.0])
+    baseline = np.column_stack([2.0 * tokens, tokens])
+    candidate = baseline.copy()
+    candidate[:6, 0] *= 0.8  # six short documents get better
+    candidate[6, 0] *= 1.2  # one long document gets worse
+    result = paired_test(
+        baseline, candidate, groups=None, metric=perplexity_metric, higher_is_better=False
+    )
+    assert result.observed_delta > 0  # worse overall, although most documents improved
+    assert result.candidate == pytest.approx(math.exp(candidate[:, 0].sum() / tokens.sum()))
+
+
+def test_macro_f1_matches_a_known_value() -> None:
+    # The same example as in test_metrics.py, checked against scikit-learn.
+    counts = classification_statistics([0, 0, 1, 1, 2, 2], [0, 1, 1, 1, 2, 0], 3)
+    assert float(macro_f1_metric(counts.sum(axis=0))) == pytest.approx(59 / 90)
+    unused_class = classification_statistics([0, 0], [0, 0], 3)
+    assert float(macro_f1_metric(unused_class.sum(axis=0))) == 1
+
+
+def test_cautions_name_the_real_risk() -> None:
+    rng = np.random.default_rng(3)
+    few = paired_test(np.zeros(10), rng.normal(size=10), groups=None)
+    assert any("only 10 independent groups" in caution for caution in few.cautions)
+    many = paired_test(np.zeros(200), rng.normal(size=200), groups=None)
+    assert many.cautions == ()
+    # 100 groups are not enough either when the differences are skewed.
+    skewed = paired_test(np.zeros(100), rng.lognormal(size=100), groups=None)
+    assert skewed.skewness > 1
+    assert ["skewed" in caution for caution in skewed.cautions] == [True]
+    # 500 rows in 10 groups count as 10.
+    grouped = paired_test(np.zeros(500), rng.normal(size=500), groups=[i // 50 for i in range(500)])
+    assert (grouped.n_samples, grouped.n_groups) == (500, 10)
+
+
+@pytest.mark.parametrize(
+    ("baseline", "candidate", "options", "message"),
+    [
+        ([], [], {}, "empty"),
+        ([1.0], [1.0, 2.0], {}, "paired"),
+        ([0.0], [0.3], {}, "only 1 independent"),
+        ([0.0] * 5, [0.3] * 5, {}, "only 5 independent"),
+        ([0.0] * 100, [0.3] * 100, {"groups": ["a", "b"] * 50}, "only 2 independent"),
+        ([0.0] * 8, [0.3] * 8, {"groups": ["a"]}, "1 groups for 8"),
+        ([0.0] * 8, [0.3] * 8, {"groups": ["a"] * 7 + [None]}, "needs a group"),
+        ([1.0, math.nan], [1.0, 2.0], {}, "NaN"),
+        ([1.0, 2.0], [1.0, math.inf], {}, "infinity"),
+        ([1.0], [1.0], {"alpha": 0}, "alpha"),
+        ([1.0], [1.0], {"n_resamples": 0}, "n_resamples"),
+        ([1.0], [1.0], {"alternative": "less"}, "alternative"),
+    ],
+)
+def test_bad_input_is_an_error_not_a_small_p_value(
+    baseline: list[float], candidate: list[float], options: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        paired_test(baseline, candidate, **({"groups": None} | options))
+
+
+def test_holm() -> None:
+    assert holm_adjust([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
+    assert holm_adjust([0.04]) == [0.04]
+    assert holm_adjust([0.9, 0.8]) == [1, 1]
+
+
+def test_align_records() -> None:
+    baseline = [{"sample_id": "b", "group_id": "g", "s": 2}, {"sample_id": "a", "group_id": "h"}]
+    candidate = [{"sample_id": "a", "group_id": "h"}, {"sample_id": "b", "group_id": "g", "s": 4}]
+    pairs = align_records(baseline, candidate, same=["group_id"])
+    assert [(a["sample_id"], b["sample_id"]) for a, b in pairs] == [("a", "a"), ("b", "b")]
+    with pytest.raises(ValueError, match="1 missing"):
+        align_records(baseline, candidate[:1])
+    with pytest.raises(ValueError, match="1 not in the baseline"):
+        align_records(baseline[:1], candidate)
+    with pytest.raises(ValueError, match="duplicate"):
+        align_records(baseline + baseline[:1], candidate)
+    with pytest.raises(ValueError, match="needs 'sample_id'"):
+        align_records([{"score": 1}], candidate)
+    with pytest.raises(ValueError, match="group_id is missing or differs"):
+        moved = [candidate[0], {**candidate[1], "group_id": "x"}]
+        align_records(baseline, moved, same=["group_id"])
+
+
+def write_predictions(path: Path, shift: float) -> Path:
+    rng = np.random.default_rng(0)
+    rows = [
+        {
+            "sample_id": str(i),
+            "group_id": f"fly-{i // 4}",
+            "y_true": i % 3,
+            "y_pred": i % 3 if shift else 0,
+            "loss": float(value) - shift,
+            "note": "text",
+        }
+        for i, value in enumerate(rng.normal(1, 0.1, 160))
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    return path
+
+
+def evaluate(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(EVALUATE), *args], capture_output=True, text=True, encoding="utf-8"
+    )
+
+
+def test_evaluate_script_writes_both_reports(tmp_path: Path) -> None:
+    files = [write_predictions(tmp_path / f"{n}.jsonl", s) for n, s in (("a", 0.0), ("b", 0.5))]
+    out = tmp_path / "report.md"
+    inputs = ["--baseline-preds", str(files[0]), "--candidate-preds", str(files[1])]
+    options = ["--lower-is-better", "loss", "--alternative", "greater", "--out-report", str(out)]
+    done = evaluate(*inputs, *options, "--group-col", "group_id")
+    assert done.returncode == 0, done.stderr
+
+    report = out.read_text(encoding="utf-8")
+    assert "| p-value | Adjusted p | Significant |" in report
+    assert "Samples: 160, in 40 independent groups" in report
+    assert "| loss (lower is better) |" in report
+    assert "corrected for 2 metrics (Holm)" in report
+    assert "does not measure how much results vary between training seeds" in report
+    assert "independent groups: if" not in report  # 40 groups need no warning
+    results = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))["results"]
+    assert [(r["metric_name"], r["is_significant"]) for r in results] == [
+        ("loss", True),
+        ("macro_f1", True),
+    ]
+
+
+def test_evaluate_script_asks_for_the_independent_unit(tmp_path: Path) -> None:
+    file = str(write_predictions(tmp_path / "a.jsonl", 0.0))
+    done = evaluate("--baseline-preds", file, "--candidate-preds", file)
+    assert done.returncode != 0
+    assert "--group-col" in done.stderr

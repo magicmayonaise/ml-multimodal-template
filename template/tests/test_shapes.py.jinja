@@ -20,6 +20,7 @@ from {{ package_name }}.eval.diagnostics import (
     mean_pairwise_cosine,
 )
 from {{ package_name }}.eval.export import export_embeddings{% if include_edge_deploy %}, export_onnx{% endif %}
+from {{ package_name }}.models.baseline import TrivialBaseline
 from {{ package_name }}.models.encoders.base import Encoder, MLPEncoder
 from {{ package_name }}.models.system import MultimodalSystem
 from {{ package_name }}.training.losses import alignment_loss, multimodal_loss
@@ -42,7 +43,12 @@ def test_forward_shapes(
     make_model: ModelFactory, micro_batch: Batch, fusion: str, hidden: tuple[str, ...]
 ) -> None:
     batch = hide(micro_batch, *hidden)
-    output = make_model(fusion)(batch.inputs, batch.masks)
+    model = make_model(fusion)
+    output = model(batch.inputs, batch.masks)
+    # Some PyTorch layers give NaN for a fully masked sample only in this mode.
+    with torch.no_grad():
+        inference = model.eval()(batch.inputs, batch.masks)
+    assert all(torch.equal(a, b) for a, b in zip(output, inference, strict=True))
     assert output.logits.shape == (8, NUM_CLASSES)
     assert output.embedding.shape == (8, 32)
     assert output.modality_embeddings.shape == (8, len(DIMS), 32)
@@ -68,6 +74,14 @@ def test_one_present_modality_passes_through(make_model: ModelFactory, micro_bat
     batch = hide(micro_batch, "text")
     output = make_model()(batch.inputs, batch.masks)
     assert torch.allclose(output.embedding, output.modality_embeddings[:, 0])
+
+
+def test_trivial_baseline_predicts_class_frequencies(micro_batch: Batch) -> None:
+    model = TrivialBaseline(DIMS, NUM_CLASSES)
+    model.fit(torch.tensor([1, 1, 1, 2]))
+    logits = model(micro_batch.inputs, micro_batch.masks).logits
+    expected = torch.tensor([1, 4, 2, 1]) / 8  # counts plus one
+    assert torch.allclose(logits.softmax(-1), expected.expand(8, -1))
 
 
 def test_encoder_satisfies_the_protocol() -> None:
@@ -105,9 +119,12 @@ def test_diagnostics_detect_collapse() -> None:
     healthy = torch.randn(512, 16)
     collapsed = torch.ones(512, 16)
     assert effective_rank(healthy) > 15
-    assert effective_rank(collapsed) == pytest.approx(1, abs=1e-4)
+    assert effective_rank(healthy + 20) > 15  # a shared offset does not hide variation
+    assert effective_rank(collapsed) == 0
     assert effective_rank(torch.zeros(4, 4)) == 0
-    assert effective_rank(torch.eye(8)) == pytest.approx(8)
+    line = torch.linspace(-1, 1, 9)[:, None] * torch.randn(1, 16)
+    assert effective_rank(line) == pytest.approx(1, abs=1e-4)
+    assert effective_rank(torch.eye(8), center=False) == pytest.approx(8)
     assert embedding_std(healthy) == pytest.approx(1, abs=0.05)
     assert embedding_std(collapsed) == 0
     assert mean_pairwise_cosine(healthy) == pytest.approx(0, abs=0.01)

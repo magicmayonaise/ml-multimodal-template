@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: {{ license }}
 set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 
+# `uv run` uses the environment as it is. Otherwise it would ignore the cpu/cuda choice.
+export UV_NO_SYNC := "1"
+# These only work if they are set before Python or CUDA starts.
+export PYTHONHASHSEED := "0"
+export CUBLAS_WORKSPACE_CONFIG := ":4096:8"
+
 # List the available recipes
 default:
     @just --list
@@ -22,39 +28,53 @@ setup-gpu: _git
 _git:
     git init --quiet
 
-# Lint, check formatting and type-check
-check:
+# Without this check, `uv run` would quietly use tools from outside the project.
+_env:
+    {% raw %}{{ if path_exists(".venv") == "true" { "" } else { error("No .venv here. Run `just setup`, or `just setup-gpu` for NVIDIA.") } }}{% endraw %}
+
+# Lint, check formatting, types and import layers
+check: _env
+    uv lock --check
     uv run ruff check .
     uv run ruff format --check .
     uv run basedpyright src/
+    uv run lint-imports --no-logo
 
 # Fix lint and formatting
-fix:
+fix: _env
     uv run ruff check --fix .
     uv run ruff format .
 
 # Run the CPU test suite
-test *ARGS:
+test *ARGS: _env
     uv run pytest {% raw %}{{ ARGS }}{% endraw %}
 
 # Run every test, including GPU and slow ones
-test-gpu:
+test-gpu: _env
+    uv run python -c "import torch; assert torch.cuda.is_available(), 'no CUDA device'; print(torch.cuda.get_device_name(), torch.cuda.get_arch_list())"
     uv run pytest -m "gpu or not gpu"
 
-# Train for two steps end to end
-smoke:
-    uv run python scripts/train.py hardware=cpu_smoke data=dev_tiny
+# Train the trivial baseline and the model for two steps, then compare them
+smoke: _env
+    uv run python scripts/train.py hardware=cpu_smoke experiment=exp_000_trivial hydra.run.dir=runs/smoke/baseline
+    uv run python scripts/train.py hardware=cpu_smoke hydra.run.dir=runs/smoke/candidate
+    uv run python scripts/evaluate.py --group-col group_id --baseline-preds runs/smoke/baseline/predictions_val.jsonl --candidate-preds runs/smoke/candidate/predictions_val.jsonl --out-report runs/smoke/report.md
 
-# Compare two prediction files with a paired bootstrap test
-evaluate *ARGS:
+# Everything that CI checks
+ci: check test smoke
+
+# Compare two prediction files with a paired significance test
+evaluate *ARGS: _env
     uv run python scripts/evaluate.py {% raw %}{{ ARGS }}{% endraw %}
 {% if include_curator %}
 # Run the curation pipeline in its own environment
 curate *ARGS:
+    uv --directory curation sync
     uv --directory curation run python pipelines/run.py {% raw %}{{ ARGS }}{% endraw %}
 
 # Test the curation pipeline
 test-curation:
+    uv --directory curation sync
     uv --directory curation run pytest
 {% endif %}
 # Delete the marker files Windows adds to downloads

@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import json
+import os
 import random
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -12,12 +15,16 @@ import pytest
 import torch
 from conftest import DIMS, NUM_CLASSES
 from torch import Tensor
+from torch.utils.data import DataLoader
 
 from {{ package_name }}.data.collators import build_loader
-from {{ package_name }}.data.datasets import SyntheticMultimodalDataset
-from {{ package_name }}.data.manifests import compute_sha256
+from {{ package_name }}.data.datasets import (
+    Sample,
+    SyntheticMultimodalDataset,
+)
 from {{ package_name }}.models.system import MultimodalSystem
 from {{ package_name }}.training.loop import TrainConfig, train
+from {{ package_name }}.utils.hashing import compute_sha256
 from {{ package_name }}.utils.reproducibility import (
     capture_provenance,
     seed_everything,
@@ -52,6 +59,28 @@ def test_different_seeds_give_different_weights() -> None:
     assert any(not torch.equal(first[name], second[name]) for name in first)
 
 
+def test_separate_processes_agree(tmp_path: Path) -> None:
+    """Catches results that depend on set or dict order, which one process cannot show."""
+    script = tmp_path / "run.py"
+    script.write_text(
+        "import hashlib, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+        "from test_reproducibility import run\n"
+        "losses, weights = run(int(sys.argv[1]))\n"
+        "blob = b''.join(weights[k].numpy().tobytes() for k in sorted(weights))\n"
+        "print(losses, hashlib.sha256(blob).hexdigest())\n"
+    )
+
+    def digest(seed: int, hash_seed: str) -> str:
+        env = {**os.environ, "PYTHONHASHSEED": hash_seed, "OMP_NUM_THREADS": "1"}
+        command = [sys.executable, str(script), str(seed)]
+        return subprocess.run(command, env=env, check=True, capture_output=True, text=True).stdout
+
+    first = digest(7, "1")
+    assert digest(7, "2") == first
+    assert digest(8, "1") != first
+
+
 def test_seed_everything_covers_every_generator() -> None:
     def draw() -> tuple[float, float, float]:
         return random.random(), float(np.random.rand()), float(torch.rand(()))
@@ -61,7 +90,7 @@ def test_seed_everything_covers_every_generator() -> None:
     seed_everything(3)
     assert draw() == first
     assert torch.are_deterministic_algorithms_enabled()
-    seed_everything(3, deterministic=False)
+    seed_everything(3, "off")
     assert not torch.are_deterministic_algorithms_enabled()
 
 
@@ -86,3 +115,37 @@ def test_provenance_works_outside_a_repository(
     changed = capture_provenance({"lr": 0.2, "out": Path("x")}, None, out)
     assert changed["config_sha256"] != record["config_sha256"]
     assert changed["manifest"] == {"path": None, "sha256": None}
+
+
+def test_warn_mode_warns_instead_of_raising() -> None:
+    seed_everything(3, "warn")
+    assert torch.is_deterministic_algorithms_warn_only_enabled()
+    seed_everything(3)
+    assert not torch.is_deterministic_algorithms_warn_only_enabled()
+
+
+def test_resume_gives_the_same_result_as_an_unbroken_run(tmp_path: Path) -> None:
+    def start(seed: int) -> tuple[MultimodalSystem, DataLoader[Sample]]:
+        seed_everything(seed)
+        data = SyntheticMultimodalDataset(20, DIMS, NUM_CLASSES, seed=7, missing_prob=0.3)
+        loader = build_loader(data, DIMS, batch_size=8, seed=7, shuffle=True)
+        return MultimodalSystem(DIMS, NUM_CLASSES), loader
+
+    options = {"grad_accum_steps": 2, "modality_dropout": 0.3, "seed": 7}
+    whole, loader = start(7)
+    expected = train(whole, loader, TrainConfig(max_steps=6, **options))
+
+    path = tmp_path / "checkpoint.pt"
+    half, loader = start(7)
+    train(half, loader, TrainConfig(max_steps=3, **options), checkpoint=path)
+    # Another seed: everything has to come from the checkpoint.
+    resumed, loader = start(99)
+    assert train(resumed, loader, TrainConfig(max_steps=6, **options), resume=path) == expected
+    for name, weight in whole.state_dict().items():
+        assert torch.equal(weight, resumed.state_dict()[name]), name
+    assert [p.name for p in tmp_path.iterdir()] == ["checkpoint.pt"]
+
+    with pytest.raises(ValueError, match="learning_rate"):
+        train(resumed, loader, TrainConfig(max_steps=6, learning_rate=1, **options), resume=path)
+    with pytest.raises(ValueError, match="already has 3"):
+        train(resumed, loader, TrainConfig(max_steps=3, **options), resume=path)

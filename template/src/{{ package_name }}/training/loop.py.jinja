@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,17 +15,29 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
-from {{ package_name }}.contracts import DatasetManifest, Split
+from {{ package_name }}.contracts import (
+    DatasetManifest,
+    DataSettings,
+    RunConfig,
+    Split,
+    check_training_allowed,
+)
 from {{ package_name }}.data.collators import Batch, build_loader
 from {{ package_name }}.data.datasets import (
     Sample,
     ShardDataset,
     SyntheticMultimodalDataset,
+    check_dataset_leakage,
 )
 from {{ package_name }}.data.transforms import drop_modalities
+from {{ package_name }}.models.baseline import TrivialBaseline
 from {{ package_name }}.models.system import MultimodalSystem
 from {{ package_name }}.training.callbacks import Callback, build_callbacks
 from {{ package_name }}.training.losses import multimodal_loss
+from {{ package_name }}.utils.checkpoint import (
+    load_checkpoint,
+    save_checkpoint,
+)
 from {{ package_name }}.utils.reproducibility import (
     capture_provenance,
     seed_everything,
@@ -46,11 +58,13 @@ class TrainConfig:
     alignment_weight: float = 0.0
     modality_dropout: float = 0.0
     log_every: int = 10
+    checkpoint_every: int = 100
     seed: int = 0
 
     def __post_init__(self) -> None:
-        if self.max_steps < 1 or self.grad_accum_steps < 1 or self.log_every < 1:
-            raise ValueError("max_steps, grad_accum_steps and log_every must be positive")
+        counts = ("max_steps", "grad_accum_steps", "log_every", "checkpoint_every")
+        if any(getattr(self, name) < 1 for name in counts):
+            raise ValueError(f"{', '.join(counts)} must be positive")
         if self.amp not in ("off", "fp16", "bf16"):
             raise ValueError(f"unknown amp mode: {self.amp!r}")
         if self.amp == "fp16" and not self.device.startswith("cuda"):
@@ -62,8 +76,16 @@ def train(
     batches: Iterable[Batch],
     cfg: TrainConfig,
     callbacks: Sequence[Callback] = (),
+    *,
+    checkpoint: Path | None = None,
+    resume: Path | None = None,
 ) -> list[float]:
-    """Train in place, repeating `batches` as needed. Return the loss of every step."""
+    """Train in place, repeating `batches` as needed. Return the loss of every step.
+
+    `checkpoint` is rewritten every `checkpoint_every` steps and at the end. Passing it as
+    `resume` continues that run: on the CPU the result is identical to an unbroken run.
+    `batches` must repeat the same order each time, as a loader from `build_loader` does.
+    """
     device = torch.device(cfg.device)
     model.to(device).train()
     optimizer = torch.optim.AdamW(
@@ -73,8 +95,25 @@ def train(
     dropout_rng = torch.Generator().manual_seed(cfg.seed)
     stream = _repeat(batches)
     losses: list[float] = []
+    parts = {"model": model, "optimizer": optimizer, "scaler": scaler}
+    generators = {"modality_dropout": dropout_rng}
+    # Settings that change the result. A resumed run may only train longer or log differently.
+    settings = asdict(cfg)
+    for name in ("max_steps", "log_every", "checkpoint_every"):
+        del settings[name]
+    if resume is not None:
+        saved = load_checkpoint(resume, parts, generators)
+        changed = sorted(k for k in settings if settings[k] != saved["settings"].get(k))
+        if changed:
+            raise ValueError(f"cannot resume {resume}: {changed} changed")
+        losses = list(saved["losses"])
+        if len(losses) >= cfg.max_steps:
+            raise ValueError(f"{resume} already has {len(losses)} of {cfg.max_steps} steps")
+        with torch.random.fork_rng(devices=[]):
+            for _ in range(len(losses) * cfg.grad_accum_steps):
+                next(stream)
 
-    for step in range(1, cfg.max_steps + 1):
+    for step in range(len(losses) + 1, cfg.max_steps + 1):
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
         for _ in range(cfg.grad_accum_steps):
@@ -104,6 +143,9 @@ def train(
         if step % cfg.log_every == 0 or step in (1, cfg.max_steps):
             for callback in callbacks:
                 callback.on_step(step, {"loss": step_loss, "grad_norm": float(grad_norm)})
+        if checkpoint is not None and (step % cfg.checkpoint_every == 0 or step == cfg.max_steps):
+            extra = {"losses": losses, "settings": settings}
+            save_checkpoint(checkpoint, parts, generators, extra)
     return losses
 
 
@@ -111,73 +153,93 @@ def train(
 def predict(
     model: MultimodalSystem, batches: Iterable[Batch], device: torch.device
 ) -> list[dict[str, Any]]:
-    """Score every sample. Both scores are higher-is-better, as evaluate.py expects."""
+    """Score every sample. Each record holds what evaluate.py needs for a paired test."""
     model.to(device).eval()
     records: list[dict[str, Any]] = []
     for batch in batches:
         moved = batch.to(device)
         log_probs = F.log_softmax(model(moved.inputs, moved.masks).logits.float(), dim=-1)
-        correct = log_probs.argmax(dim=-1) == moved.targets
+        predicted = log_probs.argmax(dim=-1)
         likelihood = log_probs.gather(1, moved.targets[:, None]).squeeze(1)
-        for sample_id, hit, value in zip(
-            batch.sample_ids, correct.tolist(), likelihood.tolist(), strict=True
+        for sample_id, group_id, truth, guess, value in zip(
+            batch.sample_ids,
+            batch.group_ids,
+            batch.targets.tolist(),
+            predicted.tolist(),
+            likelihood.tolist(),
+            strict=True,
         ):
             records.append(
-                {"sample_id": sample_id, "accuracy": float(hit), "log_likelihood": value}
+                {
+                    "sample_id": sample_id,
+                    "group_id": group_id,
+                    "y_true": truth,
+                    "y_pred": guess,
+                    "accuracy": float(truth == guess),
+                    "log_likelihood": value,
+                }
             )
     return records
 
 
-def run_experiment(cfg: dict[str, Any], run_dir: Path) -> dict[str, Any]:
+def run_experiment(cfg: RunConfig, run_dir: Path) -> dict[str, Any]:
     """Train and evaluate one configuration, and write every artifact to `run_dir`."""
-    data_cfg, hardware, train_cfg = cfg["data"], cfg["hardware"], cfg["train"]
-    device = resolve_device(hardware["device"])
-    seed_everything(cfg["seed"], deterministic=cfg["deterministic"])
+    data, hardware = cfg.data, cfg.hardware
+    device = resolve_device(hardware.device, hardware.amp)
+    seed_everything(cfg.seed, cfg.determinism)
 
-    manifest_path = Path(data_cfg["manifest"]) if data_cfg["manifest"] else None
-    provenance = capture_provenance(cfg, manifest_path, run_dir / "provenance.json")
-    dims: dict[str, int] = data_cfg["modality_dims"]
-    train_set = build_dataset(data_cfg, "train", cfg["seed"])
-    val_set = build_dataset(data_cfg, "val", cfg["seed"])
-    model = MultimodalSystem(dims, data_cfg["num_classes"], **cfg["model"])
-    callbacks = build_callbacks(cfg["tracking"], run_dir, cfg)
+    config = cfg.model_dump(mode="json")
+    manifest_path = Path(data.manifest) if data.manifest else None
+    provenance = capture_provenance(config, manifest_path, run_dir / "provenance.json")
+    dims: dict[str, int] = dict(data.modality_dims)
+    registry = Path(cfg.storage.manifest_dir) / "licenses.yaml"
+    train_set = build_dataset(data, "train", cfg.seed, registry)
+    val_set = build_dataset(data, "val", cfg.seed, registry)
+    system = TrivialBaseline if cfg.model.kind == "trivial" else MultimodalSystem
+    model = system(dims, data.num_classes, **cfg.model.model_dump(exclude={"kind"}))
+    resume = Path(cfg.resume) if cfg.resume else None
+    callbacks = build_callbacks(cfg.tracking, run_dir, config)
 
     train_loader = build_loader(
         train_set,
         dims,
-        batch_size=hardware["batch_size"],
-        seed=cfg["seed"],
+        batch_size=hardware.batch_size,
+        seed=cfg.seed,
         shuffle=True,
-        num_workers=hardware["num_workers"],
+        num_workers=hardware.num_workers,
         pin_memory=device.type == "cuda",
     )
-    losses = train(
-        model,
-        train_loader,
-        TrainConfig(
-            **train_cfg,
-            amp=hardware["amp"],
-            grad_accum_steps=hardware["grad_accum_steps"],
+    losses: list[float] = []
+    if isinstance(model, TrivialBaseline):
+        model.fit(torch.cat([batch.targets for batch in train_loader]))
+    else:
+        train_config = TrainConfig(
+            **cfg.train.model_dump(),
+            amp=hardware.amp,
+            grad_accum_steps=hardware.grad_accum_steps,
             device=str(device),
-            seed=cfg["seed"],
-        ),
-        callbacks,
-    )
+            seed=cfg.seed,
+        )
+        checkpoint = run_dir / "checkpoint.pt"
+        losses = train(
+            model, train_loader, train_config, callbacks, checkpoint=checkpoint, resume=resume
+        )
 
     val_loader = build_loader(
-        val_set, dims, batch_size=hardware["batch_size"], seed=cfg["seed"], shuffle=False
+        val_set, dims, batch_size=hardware.batch_size, seed=cfg.seed, shuffle=False
     )
     records = predict(model, val_loader, device)
-    with (run_dir / "predictions.jsonl").open("w", encoding="utf-8", newline="\n") as file:
+    with (run_dir / "predictions_val.jsonl").open("w", encoding="utf-8", newline="\n") as file:
         file.writelines(json.dumps(record) + "\n" for record in records)
     torch.save(model.state_dict(), run_dir / "model.pt")
 
     summary: dict[str, Any] = {
         "steps": len(losses),
-        "first_loss": losses[0],
-        "final_loss": losses[-1],
+        "first_loss": losses[0] if losses else None,
+        "final_loss": losses[-1] if losses else None,
         "val_accuracy": sum(r["accuracy"] for r in records) / len(records),
         "val_log_likelihood": sum(r["log_likelihood"] for r in records) / len(records),
+        "val_groups": len({r["group_id"] for r in records}),
         "device": str(device),
         "git_commit": provenance["git"]["commit"],
     }
@@ -186,36 +248,41 @@ def run_experiment(cfg: dict[str, Any], run_dir: Path) -> dict[str, Any]:
     return summary
 
 
-def build_dataset(data_cfg: Mapping[str, Any], split: Split, seed: int) -> Dataset[Sample]:
+def build_dataset(data: DataSettings, split: Split, seed: int, licenses: Path) -> Dataset[Sample]:
     """Create the dataset that the `data` config group describes."""
-    if data_cfg["kind"] == "synthetic":
+    dims = dict(data.modality_dims)
+    if data.kind == "synthetic":
+        size = data.num_train if split == "train" else data.num_val
+        assert size is not None  # DataSettings checks this
         return SyntheticMultimodalDataset(
-            data_cfg["num_train" if split == "train" else "num_val"],
-            data_cfg["modality_dims"],
-            data_cfg["num_classes"],
-            seed=seed,
-            split=split,
-            missing_prob=data_cfg["missing_prob"],
+            size, dims, data.num_classes, seed=seed, split=split, missing_prob=data.missing_prob
         )
-    if data_cfg["kind"] == "shards":
-        path = Path(data_cfg["manifest"])
-        if not path.is_file():
-            raise FileNotFoundError(f"no manifest at {path}: curate or download the data first")
-        manifest = DatasetManifest.load(path)
-        if manifest.modality_dims != dict(data_cfg["modality_dims"]):
-            raise ValueError(
-                f"config expects modalities {dict(data_cfg['modality_dims'])}, "
-                f"but the manifest has {manifest.modality_dims}"
-            )
-        return ShardDataset(manifest, Path(data_cfg["root"]), split)
-    raise ValueError(f"unknown data kind: {data_cfg['kind']!r}")
+    assert data.manifest is not None and data.root is not None  # DataSettings checks this
+    path, root = Path(data.manifest), Path(data.root)
+    if not path.is_file():
+        raise FileNotFoundError(f"no manifest at {path}: curate or download the data first")
+    manifest = DatasetManifest.load(path)
+    if manifest.modality_dims != dims:
+        raise ValueError(
+            f"config expects modalities {dims}, but the manifest has {manifest.modality_dims}"
+        )
+    check_training_allowed(manifest.name, licenses)
+    dataset = ShardDataset(manifest, root, split)
+    if split == "train":  # once per run: this reads every shard of every split
+        check_dataset_leakage(manifest, root)
+    return dataset
 
 
-def resolve_device(name: str) -> torch.device:
-    """Return the requested device, or fail instead of falling back to the CPU."""
+def resolve_device(name: str, amp: str = "off") -> torch.device:
+    """Return the requested device, or fail instead of falling back to something slower."""
     device = torch.device(name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available. Did you run `just setup-gpu`?")
+    if device.type == "cuda" and amp == "bf16":
+        # The default also counts emulation, which is slow on GPUs such as the RTX 2070.
+        native = torch.cuda.is_bf16_supported(including_emulation=False)
+        if not native:
+            raise RuntimeError("this GPU has no native bf16. Use hardware.amp=fp16.")
     if device.type == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError("MPS is not available on this machine.")
     return device

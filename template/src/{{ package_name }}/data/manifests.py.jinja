@@ -3,18 +3,12 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 
 import pandas as pd
 
 from {{ package_name }}.contracts import DatasetManifest
-
-
-def compute_sha256(path: Path) -> str:
-    """Hash a file without loading it into memory."""
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+from {{ package_name }}.utils.hashing import compute_sha256
 
 
 def verify_manifest_checksums(manifest: DatasetManifest, root: Path) -> None:
@@ -41,10 +35,14 @@ def check_no_split_leakage(
     df: pd.DataFrame,
     id_col: str = "sample_id",
     split_col: str = "split",
-    group_col: str | None = None,
+    group_col: str = "group_id",
+    content_col: str | None = None,
 ) -> None:
-    """Raise if a sample, or a group such as a patient or video, is in several splits."""
-    for column in (id_col, group_col):
+    """Raise if a sample, a group such as an animal or video, or its content spans splits.
+
+    `content_col` holds a hash of each sample. It finds copies that were given a new ID.
+    """
+    for column in (id_col, group_col, content_col):
         if column is None:
             continue
         if df[column].isna().any():
