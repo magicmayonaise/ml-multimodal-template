@@ -50,17 +50,17 @@ def test_false_positive_rate_is_close_to_alpha() -> None:
 
 
 def test_groups_prevent_false_positives() -> None:
-    """Twelve animals, 20 frames each, and no effect: frames of one animal are similar."""
+    """Twelve videos, 20 frames each, and no effect: frames of one video are similar."""
     rng = np.random.default_rng(1)
-    animals = np.repeat(np.arange(12), 20).tolist()
+    videos = np.repeat(np.arange(12), 20).tolist()
     trials = 200
-    hits = {"by animal": 0, "by frame": 0}
+    hits = {"by video": 0, "by frame": 0}
     for i in range(trials):
         scores = np.repeat(rng.normal(size=12), 20) + rng.normal(size=240)
-        for name, groups in (("by animal", animals), ("by frame", None)):
+        for name, groups in (("by video", videos), ("by frame", None)):
             result = paired_test(np.zeros(240), scores, groups=groups, n_resamples=300, seed=i)
             hits[name] += result.is_significant
-    assert hits["by animal"] / trials < 0.11
+    assert hits["by video"] / trials < 0.11
     assert hits["by frame"] / trials > 0.4  # the mistake this design prevents
 
 
@@ -162,7 +162,7 @@ def write_predictions(path: Path, shift: float) -> Path:
     rows = [
         {
             "sample_id": str(i),
-            "group_id": f"fly-{i // 4}",
+            "group_id": f"group-{i // 4}",
             "y_true": i % 3,
             "y_pred": i % 3 if shift else 0,
             "loss": float(value) - shift,
@@ -200,6 +200,35 @@ def test_evaluate_script_writes_both_reports(tmp_path: Path) -> None:
         ("loss", True),
         ("macro_f1", True),
     ]
+
+
+@pytest.mark.parametrize(
+    ("truth", "guess"), [(0.25, 0.75), ("a cat", "a dog"), (-1, 1)], ids=["decimal", "text", "sign"]
+)
+def test_evaluate_script_works_for_other_tasks(
+    tmp_path: Path, truth: object, guess: object
+) -> None:
+    """Regression and text output are not classes, so there is no F1 to report."""
+    files = []
+    for name, shift in (("a", 0.0), ("b", 0.5)):
+        files.append(tmp_path / f"{name}.jsonl")
+        rows = [
+            {
+                "sample_id": str(i),
+                "group_id": str(i),
+                "y_true": truth,
+                "y_pred": guess,
+                "score": i / 40 + shift,
+            }
+            for i in range(40)
+        ]
+        files[-1].write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    out = tmp_path / "report.md"
+    inputs = ["--baseline-preds", str(files[0]), "--candidate-preds", str(files[1])]
+    done = evaluate(*inputs, "--group-col", "group_id", "--out-report", str(out))
+    assert done.returncode == 0, done.stderr
+    results = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))["results"]
+    assert [r["metric_name"] for r in results] == ["score"]
 
 
 def test_evaluate_script_asks_for_the_independent_unit(tmp_path: Path) -> None:

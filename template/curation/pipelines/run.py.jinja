@@ -79,7 +79,7 @@ def content_hash(record: Record, modalities: Sequence[str]) -> str:
 
 
 def assign_split(record: Record, splits: dict[str, float]) -> str:
-    """Split by a hash of the group, so an animal, session or video is never in two splits.
+    """Split by a hash of the group, so a person, document or video is never in two splits.
 
     A group also keeps its split when the dataset grows.
     """

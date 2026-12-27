@@ -124,6 +124,18 @@ def test_answers_render_valid_files(tmp_path: Path, answers: dict[str, str]) -> 
             assert text.startswith(f"# SPDX-License-Identifier: {license_id}\n"), path
 
 
+def test_projects_start_neutral(tmp_path: Path) -> None:
+    """The template serves every kind of project, so no example may come from one of them."""
+    project = render(tmp_path / "p", **FULL)
+    words = re.compile(r"\b(aule|fly|flies|drosophila|connectome|animals?|mice|helia)\b", re.I)
+    found = [
+        f"{path.relative_to(project)}: {match.group()}"
+        for path in text_files(project)
+        if (match := words.search(path.read_text(encoding="utf-8")))
+    ]
+    assert not found
+
+
 def test_awkward_text_is_escaped(tmp_path: Path) -> None:
     text = 'Say "hi" & 5 < 6 \\ naïve \U0001f600'
     project = render(tmp_path / "p", description=text, author_name="Zoë O'Neil")
@@ -170,7 +182,7 @@ def test_torch_index_isolation(tmp_path: Path) -> None:
 def test_curation_imports_are_banned_in_the_package(tmp_path: Path) -> None:
     project = render(tmp_path / "p", **FULL)
     source = "import nemo_curator\nimport ray\n\nprint(nemo_curator, ray)\n"
-    (project / "src" / "aule_multimodal" / "bad.py").write_text(source)
+    (project / "src" / "my_ml_project" / "bad.py").write_text(source)
     (project / "curation" / "pipelines" / "fine.py").write_text(source)
     output = run(project, "ruff", "check", "--no-cache", "--output-format=concise", ".", ok=False)
     assert output.count("TID251") == 2
@@ -219,10 +231,10 @@ def check_one_torch_version(project: Path) -> None:
 
 def check_that_gates_can_fail(project: Path) -> None:
     """Plant one mistake at a time. Each has to fail for its own reason, and only then."""
-    package = project / "src" / "aule_multimodal"
+    package = project / "src" / "my_ml_project"
     tests = ("uv", "run", "--no-sync", "pytest", "-q", "tests/test_architecture.py")
     layers = ("uv", "run", "--no-sync", "lint-imports", "--no-logo")
-    upward = "\nfrom aule_multimodal.training import losses  # noqa: E402, F401\n"
+    upward = "\nfrom my_ml_project.training import losses  # noqa: E402, F401\n"
     mistakes = [
         (package / "models" / "system.py", upward, layers, "not allowed to import"),
         (package / "extra.py", "", layers, "extra"),

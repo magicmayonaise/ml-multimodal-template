@@ -174,15 +174,15 @@ def test_samples_without_a_group_are_rejected(tmp_path: Path) -> None:
 def test_training_needs_a_license_that_allows_it(tmp_path: Path) -> None:
     registry = tmp_path / "licenses.yaml"
     with pytest.raises(PermissionError, match="no entry"):
-        check_training_allowed("flies", registry)
-    entry = "flies: {spdx_license: CC-BY-4.0, source: lab, clause: Any use., training_allowed: %s}"
+        check_training_allowed("clips", registry)
+    entry = "clips: {spdx_license: CC-BY-4.0, source: lab, clause: Any use., training_allowed: %s}"
     registry.write_text(entry % "true")
-    check_training_allowed("flies", registry)
+    check_training_allowed("clips", registry)
     with pytest.raises(PermissionError, match="no entry"):
-        check_training_allowed("mice", registry)
+        check_training_allowed("other", registry)
     registry.write_text(entry % "false")
     with pytest.raises(PermissionError, match="may not be used"):
-        check_training_allowed("flies", registry)
+        check_training_allowed("clips", registry)
 
 
 def test_manifest_round_trip_and_checksums(

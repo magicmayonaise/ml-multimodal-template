@@ -38,7 +38,7 @@ def check_no_split_leakage(
     group_col: str = "group_id",
     content_col: str | None = None,
 ) -> None:
-    """Raise if a sample, a group such as an animal or video, or its content spans splits.
+    """Raise if a sample, a group such as a person or video, or its content spans splits.
 
     `content_col` holds a hash of each sample. It finds copies that were given a new ID.
     """

@@ -2,8 +2,8 @@
 """Compare two prediction files with a paired significance test.
 
 Both files hold one record per sample (JSONL or Parquet): `sample_id`, `group_id` and one
-numeric column per metric. `y_true` and `y_pred` add macro-F1. Training writes such a file
-for every run.
+numeric column per metric, for any kind of task. If `y_true` and `y_pred` are class numbers,
+macro-F1 is added. Training writes such a file for every run.
 
 python scripts/evaluate.py --group-col group_id \
     --baseline-preds runs/A/predictions_val.jsonl --candidate-preds runs/B/predictions_val.jsonl
@@ -59,6 +59,12 @@ def metric_columns(records: Sequence[dict[str, Any]], group_col: str | None) -> 
     return [name for name in first if name not in skip and isinstance(first[name], Real)]
 
 
+def has_class_labels(records: Sequence[dict[str, Any]]) -> bool:
+    """Decimals are regression targets and text is generated output: F1 means nothing there."""
+    values = [record.get(key) for record in records for key in ("y_true", "y_pred")]
+    return all(type(value) is int and value >= 0 for value in values)
+
+
 def compare(
     baseline: Sequence[dict[str, Any]],
     candidate: Sequence[dict[str, Any]],
@@ -74,9 +80,10 @@ def compare(
     unknown = sorted(set(args.lower_is_better) - set(metrics))
     if unknown:
         raise ValueError(f"--lower-is-better names no metric: {unknown}")
-    labeled = all({"y_true", "y_pred"} <= record.keys() for record in [*baseline, *candidate])
+    # Both systems must have been scored against the same truth, whatever its type.
     same = [args.group_col] if args.group_col else []
-    pairs = align_records(baseline, candidate, same=same + (["y_true"] if labeled else []))
+    same += ["y_true"] if any("y_true" in record for record in [*baseline, *candidate]) else []
+    pairs = align_records(baseline, candidate, same=same)
     options: dict[str, Any] = {
         "groups": [a[args.group_col] for a, _ in pairs] if args.group_col else None,
         "alternative": args.alternative,
@@ -94,7 +101,7 @@ def compare(
         )
         for name in metrics
     ]
-    if labeled:
+    if has_class_labels([*baseline, *candidate]):
         truth = [int(a["y_true"]) for a, _ in pairs]
         guesses = [[int(record["y_pred"]) for record in side] for side in zip(*pairs, strict=True)]
         classes = 1 + max(*truth, *guesses[0], *guesses[1])
@@ -170,7 +177,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     unit.add_argument(
         "--independent-samples",
         action="store_true",
-        help="only if no two samples share an animal, patient, session or video",
+        help="only if no two samples share a person, document, session or video",
     )
     parser.add_argument("--lower-is-better", action="append", default=[], metavar="METRIC")
     parser.add_argument("--n-resamples", type=int, default=10_000)
