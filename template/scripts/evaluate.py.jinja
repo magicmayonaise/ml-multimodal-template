@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: {{ license }}
-"""Compare two prediction files with a paired bootstrap test.
+"""Compare two prediction files with a paired significance test.
 
-Both files hold one record per sample (JSONL or Parquet): `sample_id` plus one numeric
-column per metric, where higher is better. Training writes such a file for every run.
+Both files hold one record per sample (JSONL or Parquet): `sample_id`, `group_id` and one
+numeric column per metric. `y_true` and `y_pred` add macro-F1. Training writes such a file
+for every run.
 
-python scripts/evaluate.py \
-    --baseline-preds runs/A/predictions.jsonl --candidate-preds runs/B/predictions.jsonl
+python scripts/evaluate.py --group-col group_id \
+    --baseline-preds runs/A/predictions_val.jsonl --candidate-preds runs/B/predictions_val.jsonl
 """
 
 import argparse
@@ -20,10 +21,20 @@ from typing import Any
 
 import pyarrow.parquet as pq
 
-from {{ package_name }}.eval.metrics import (
-    BootstrapResult,
-    align_paired_scores,
-    paired_bootstrap_test,
+from {{ package_name }}.eval.significance import (
+    PairedTestResult,
+    align_records,
+    classification_statistics,
+    holm_adjust,
+    macro_f1_metric,
+    paired_test,
+)
+
+NOT_METRICS = {"sample_id", "group_id", "y_true", "y_pred"}
+SEED_NOTE = (
+    "This test compares two trained checkpoints on this data. It does not measure how much "
+    "results vary between training seeds. To claim that a method is better, compare at least "
+    "5 paired seeds"
 )
 
 
@@ -41,49 +52,127 @@ def load_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def metric_columns(records: Sequence[dict[str, Any]]) -> list[str]:
+def metric_columns(records: Sequence[dict[str, Any]], group_col: str | None) -> list[str]:
     """Return the numeric columns, in the order of the first record."""
     first = records[0]
-    return [name for name in first if name != "sample_id" and isinstance(first[name], Real)]
+    skip = NOT_METRICS | {group_col}
+    return [name for name in first if name not in skip and isinstance(first[name], Real)]
+
+
+def compare(
+    baseline: Sequence[dict[str, Any]],
+    candidate: Sequence[dict[str, Any]],
+    args: argparse.Namespace,
+) -> list[PairedTestResult]:
+    """Test every metric that both files contain."""
+    metrics = metric_columns(baseline, args.group_col)
+    if set(metrics) != set(metric_columns(candidate, args.group_col)):
+        raise ValueError(
+            "both files need the same numeric columns: "
+            f"baseline has {metrics}, candidate has {metric_columns(candidate, args.group_col)}"
+        )
+    unknown = sorted(set(args.lower_is_better) - set(metrics))
+    if unknown:
+        raise ValueError(f"--lower-is-better names no metric: {unknown}")
+    labeled = all({"y_true", "y_pred"} <= record.keys() for record in [*baseline, *candidate])
+    same = [args.group_col] if args.group_col else []
+    pairs = align_records(baseline, candidate, same=same + (["y_true"] if labeled else []))
+    options: dict[str, Any] = {
+        "groups": [a[args.group_col] for a, _ in pairs] if args.group_col else None,
+        "alternative": args.alternative,
+        "n_resamples": args.n_resamples,
+        "alpha": args.alpha,
+        "seed": args.seed,
+    }
+    results = [
+        paired_test(
+            [a[name] for a, _ in pairs],
+            [b[name] for _, b in pairs],
+            metric_name=name,
+            higher_is_better=name not in args.lower_is_better,
+            **options,
+        )
+        for name in metrics
+    ]
+    if labeled:
+        truth = [int(a["y_true"]) for a, _ in pairs]
+        guesses = [[int(record["y_pred"]) for record in side] for side in zip(*pairs, strict=True)]
+        classes = 1 + max(*truth, *guesses[0], *guesses[1])
+        first, second = (classification_statistics(truth, g, classes) for g in guesses)
+        results.append(
+            paired_test(first, second, metric=macro_f1_metric, metric_name="macro_f1", **options)
+        )
+    if not results:
+        raise ValueError("the files contain no metrics")
+    return results
 
 
 def render_report(
-    results: Sequence[BootstrapResult], baseline: Path, candidate: Path, created_at: str
+    results: Sequence[PairedTestResult],
+    adjusted: Sequence[float],
+    baseline: Path,
+    candidate: Path,
+    created_at: str,
 ) -> str:
-    """Format the results as a Markdown ablation table."""
+    """Format the results as a Markdown report. The interpretation is left to the author."""
     first = results[0]
     level = f"{100 * (1 - first.alpha):g}%"
     lines = [
-        "# Paired bootstrap report",
+        "# Paired comparison",
         "",
+        "- Status: draft",
         f"- Baseline: `{baseline.as_posix()}`",
         f"- Candidate: `{candidate.as_posix()}`",
-        f"- Samples: {first.n_samples}",
+        f"- Samples: {first.n_samples}, in {first.n_groups} independent groups",
         f"- Test: {first.alternative}, alpha {first.alpha:g}, "
         f"{first.n_resamples} resamples, seed {first.seed}",
         f"- Created: {created_at}",
         "",
-        f"| Metric | Baseline | Candidate | Observed Δ | {level} CI | p-value | Significant |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | :---: |",
+        "## Metrics",
+        "",
+        f"| Metric | Baseline | Candidate | Observed Δ | {level} CI | p-value "
+        "| Adjusted p | Significant |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ]
-    lines += [
-        f"| {r.metric_name} | {r.baseline_mean:.4f} | {r.candidate_mean:.4f} "
-        f"| {r.observed_delta:+.4f} | [{r.ci_low:+.4f}, {r.ci_high:+.4f}] "
-        f"| {r.p_value:.4g} | {'yes' if r.is_significant else 'no'} |"
-        for r in results
+    for r, p in zip(results, adjusted, strict=True):
+        verdict = "no" if p >= r.alpha else "yes, see notes" if r.cautions else "yes"
+        name = r.metric_name if r.higher_is_better else f"{r.metric_name} (lower is better)"
+        lines.append(
+            f"| {name} | {r.baseline:.4f} | {r.candidate:.4f} "
+            f"| {r.observed_delta:+.4f} | [{r.ci_low:+.4f}, {r.ci_high:+.4f}] "
+            f"| {r.p_value:.4g} | {p:.4g} | {verdict} |"
+        )
+    metrics_with: dict[str, list[str]] = {}
+    for r in results:
+        for caution in r.cautions:
+            metrics_with.setdefault(caution, []).append(r.metric_name)
+    notes = [
+        caution if len(names) == len(results) else f"{', '.join(names)}: {caution}"
+        for caution, names in metrics_with.items()
     ]
-    notes = sorted({r.warning for r in results if r.warning})
     if len(results) > 1:
-        notes.append(f"p-values are not corrected for testing {len(results)} metrics")
-    if notes:
-        lines += ["", *(f"> **Note:** {note}." for note in notes)]
+        notes.append(f"adjusted p-values are corrected for {len(results)} metrics (Holm)")
+    if first.n_groups == first.n_samples:
+        notes.append("every sample was treated as independent")
+    notes.append(SEED_NOTE)
+    lines += ["", *(f"- **Note:** {note}." for note in notes)]
+    lines += ["", "## Interpretation", "", "_To be written._"]
+    lines += ["", "## Next steps", "", "_To be written._"]
     return "\n".join(lines) + "\n"
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Paired bootstrap test on two prediction files.")
+    parser = argparse.ArgumentParser(description="Paired significance test on two files.")
     parser.add_argument("--baseline-preds", type=Path, required=True)
     parser.add_argument("--candidate-preds", type=Path, required=True)
+    unit = parser.add_mutually_exclusive_group(required=True)
+    unit.add_argument("--group-col", help="column with the independent unit, such as group_id")
+    unit.add_argument(
+        "--independent-samples",
+        action="store_true",
+        help="only if no two samples share an animal, patient, session or video",
+    )
+    parser.add_argument("--lower-is-better", action="append", default=[], metavar="METRIC")
     parser.add_argument("--n-resamples", type=int, default=10_000)
     parser.add_argument("--alpha", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=42)
@@ -98,36 +187,22 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8")
     args = parse_args()
     now = datetime.now(UTC)
-    baseline = load_records(args.baseline_preds)
-    candidate = load_records(args.candidate_preds)
-    metrics = metric_columns(baseline)
-    if not metrics or set(metrics) != set(metric_columns(candidate)):
-        raise ValueError(
-            "both files need the same numeric columns: "
-            f"baseline has {metrics}, candidate has {metric_columns(candidate)}"
-        )
+    results = compare(load_records(args.baseline_preds), load_records(args.candidate_preds), args)
+    adjusted = holm_adjust([result.p_value for result in results])
 
-    results: list[BootstrapResult] = []
-    for name in metrics:
-        scores = align_paired_scores(baseline, candidate, score_key=name)
-        results.append(
-            paired_bootstrap_test(
-                *scores,
-                metric_name=name,
-                n_resamples=args.n_resamples,
-                alpha=args.alpha,
-                seed=args.seed,
-                alternative=args.alternative,
-            )
-        )
-
-    out = args.out_report or Path("reports/eval") / f"bootstrap_{now:%Y%m%d-%H%M%S}.md"
-    report = render_report(results, args.baseline_preds, args.candidate_preds, now.isoformat())
+    out = args.out_report or Path("reports/eval") / f"paired_{now:%Y%m%d-%H%M%S}.md"
+    report = render_report(
+        results, adjusted, args.baseline_preds, args.candidate_preds, now.isoformat()
+    )
     summary = {
         "created_at": now.isoformat(),
         "baseline": args.baseline_preds.as_posix(),
         "candidate": args.candidate_preds.as_posix(),
-        "results": [result.model_dump() for result in results],
+        "group_col": args.group_col,
+        "results": [
+            {**result.model_dump(mode="json"), "p_adjusted": p, "is_significant": p < args.alpha}
+            for result, p in zip(results, adjusted, strict=True)
+        ],
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report, encoding="utf-8", newline="\n")

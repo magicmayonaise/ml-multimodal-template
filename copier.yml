@@ -119,8 +119,7 @@ _message_after_copy: |
   Next:
     cd {{ _copier_conf.dst_path }}
     just setup        (CPU or Apple Silicon; use `just setup-gpu` for NVIDIA)
-    just check
-    just test
-    just smoke
+    just ci           (check, test, and train two small models)
+    git add -A        (commit uv.lock too: CI needs it)
 
   No `just`? Install it with: uv tool install rust-just

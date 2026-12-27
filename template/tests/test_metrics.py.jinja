@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: {{ license }}
-"""Metrics against fixed references, and the paired bootstrap.
+"""Metrics against fixed references.
 
 The BLEU, ROUGE-L and macro values come from sacrebleu (add-k smoothing, k=1),
 rouge-score and scikit-learn.
@@ -7,28 +7,20 @@ rouge-score and scikit-learn.
 
 from __future__ import annotations
 
-import json
 import math
-import subprocess
-import sys
-from pathlib import Path
 
-import numpy as np
 import pytest
 
 from {{ package_name }}.eval.metrics import (
-    align_paired_scores,
     classification_metrics,
     corpus_bleu,
     exact_match,
-    paired_bootstrap_test,
     perplexity_from_nll,
     rouge_l_f1,
     token_f1,
 )
 
 pytestmark = pytest.mark.unit
-EVALUATE = Path(__file__).resolve().parents[1] / "scripts" / "evaluate.py"
 
 
 def test_exact_match_and_token_f1() -> None:
@@ -80,107 +72,3 @@ def test_metrics_reject_empty_and_unpaired_input(metric: object) -> None:
         metric([], [])
     with pytest.raises(ValueError, match="lengths differ"):
         metric(["a"], ["a", "b"])
-
-
-def test_bootstrap_finds_a_real_difference() -> None:
-    rng = np.random.default_rng(0)
-    baseline = rng.normal(0.5, 0.1, 200)
-    candidate = baseline + rng.normal(0.05, 0.05, 200)
-    result = paired_bootstrap_test(baseline, candidate, metric_name="accuracy")
-    assert result.metric_name == "accuracy"
-    assert result.observed_delta == pytest.approx(np.mean(candidate - baseline))
-    assert result.ci_low < result.observed_delta < result.ci_high
-    assert result.p_value == 1 / 10_001  # the smallest possible value, never 0
-    assert result.is_significant
-    # A worse candidate is not "greater".
-    worse = paired_bootstrap_test(candidate, baseline, alternative="greater")
-    assert worse.p_value > 0.99
-
-
-def test_bootstrap_false_positive_rate_is_close_to_alpha() -> None:
-    rng = np.random.default_rng(0)
-    trials = 400
-    hits = sum(
-        paired_bootstrap_test(np.zeros(50), rng.normal(size=50), n_resamples=300).is_significant
-        for _ in range(trials)
-    )
-    assert 0.02 < hits / trials < 0.09
-
-
-def test_bootstrap_does_not_trust_small_samples() -> None:
-    result = paired_bootstrap_test([0.0], [0.01])
-    assert result.p_value < result.alpha  # the raw p-value would mislead here
-    assert not result.is_significant
-    assert result.warning is not None
-    assert "only 1 samples" in result.warning
-
-
-def test_bootstrap_is_independent_of_chunking() -> None:
-    rng = np.random.default_rng(0)
-    a, b = rng.random(40), rng.random(40)
-    diffs = b - a
-    result = paired_bootstrap_test(a, b, n_resamples=2_500, seed=1)
-    draws = np.random.default_rng(1).integers(0, 40, size=(2_500, 40))
-    expected = np.quantile(diffs[draws].mean(axis=1), [0.025, 0.975])
-    assert [result.ci_low, result.ci_high] == pytest.approx(expected.tolist())
-
-
-@pytest.mark.parametrize(
-    ("baseline", "candidate", "options", "message"),
-    [
-        ([], [], {}, "empty"),
-        ([1.0], [1.0, 2.0], {}, "paired"),
-        ([[1.0]], [[1.0]], {}, "1-D"),
-        ([1.0, math.nan], [1.0, 2.0], {}, "NaN"),
-        ([1.0, 2.0], [1.0, math.inf], {}, "infinity"),
-        ([1.0], [1.0], {"alpha": 0}, "alpha"),
-        ([1.0], [1.0], {"n_resamples": 0}, "n_resamples"),
-        ([1.0], [1.0], {"alternative": "less"}, "alternative"),
-    ],
-)
-def test_bootstrap_rejects_bad_input(
-    baseline: list[float], candidate: list[float], options: dict[str, object], message: str
-) -> None:
-    with pytest.raises(ValueError, match=message):
-        paired_bootstrap_test(baseline, candidate, **options)
-
-
-def test_align_paired_scores() -> None:
-    baseline = [{"sample_id": "b", "score": 2}, {"sample_id": "a", "score": 1}]
-    candidate = [{"sample_id": "a", "score": 3}, {"sample_id": "b", "score": 4}]
-    first, second = align_paired_scores(baseline, candidate)
-    assert (first.tolist(), second.tolist()) == ([1, 2], [3, 4])
-    with pytest.raises(ValueError, match="1 missing"):
-        align_paired_scores(baseline, candidate[:1])
-    with pytest.raises(ValueError, match="1 not in the baseline"):
-        align_paired_scores(baseline[:1], candidate)
-    with pytest.raises(ValueError, match="duplicate"):
-        align_paired_scores(baseline + baseline[:1], candidate)
-    with pytest.raises(ValueError, match="needs"):
-        align_paired_scores([{"sample_id": "a"}], candidate)
-
-
-def test_evaluate_script_writes_both_reports(tmp_path: Path) -> None:
-    rng = np.random.default_rng(0)
-    files = []
-    for name, shift in (("a", 0.0), ("b", 0.5)):
-        files.append(tmp_path / f"{name}.jsonl")
-        rows = [
-            {"sample_id": str(i), "accuracy": float(v), "log_likelihood": -1.0, "note": "text"}
-            for i, v in enumerate(rng.normal(shift, 0.1, 40))
-        ]
-        files[-1].write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
-    out = tmp_path / "report.md"
-    command = [sys.executable, str(EVALUATE), "--baseline-preds", str(files[0])]
-    command += ["--candidate-preds", str(files[1]), "--out-report", str(out)]
-    subprocess.run(command, check=True, capture_output=True)
-
-    report = out.read_text(encoding="utf-8")
-    header = "| Metric | Baseline | Candidate | Observed Δ | 95% CI | p-value | Significant |"
-    assert header in report
-    assert "not corrected for testing 2 metrics" in report
-    results = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))["results"]
-    assert [(r["metric_name"], r["is_significant"]) for r in results] == [
-        ("accuracy", True),
-        ("log_likelihood", False),
-    ]

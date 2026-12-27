@@ -3,15 +3,18 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import pytest
 import torch
+from conftest import NUM_CLASSES
 
 from {{ package_name }}.data.collators import Batch
 from {{ package_name }}.models.system import MultimodalSystem
 from {{ package_name }}.training.loop import (
     TrainConfig,
+    predict,
     resolve_device,
     train,
 )
@@ -22,8 +25,14 @@ ModelFactory = Callable[..., MultimodalSystem]
 @pytest.mark.unit
 @pytest.mark.parametrize("fusion", ["mean", "gated"])
 def test_overfit_one_batch(make_model: ModelFactory, micro_batch: Batch, fusion: str) -> None:
-    losses = train(make_model(fusion), [micro_batch], TrainConfig(max_steps=40, learning_rate=1e-2))
-    assert losses[-1] < 0.1 * losses[0]
+    model = make_model(fusion)
+    train(model, [micro_batch], TrainConfig(max_steps=40, learning_rate=1e-2))
+    records = predict(model, [micro_batch], torch.device("cpu"))
+    # Measured from chance level, not from the first loss, which depends on the initialization.
+    # For a loss that cannot reach 0, such as with label smoothing, subtract its minimum.
+    loss = -sum(r["log_likelihood"] for r in records) / len(records)
+    assert all(r["accuracy"] == 1 for r in records)
+    assert loss < 0.1 * math.log(NUM_CLASSES)
 
 
 @pytest.mark.unit

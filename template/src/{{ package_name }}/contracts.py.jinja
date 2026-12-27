@@ -1,21 +1,25 @@
 # SPDX-License-Identifier: {{ license }}
-"""Contracts for the data that crosses from curation to training."""
+"""Contracts for run configuration and for the data that crosses from curation to training."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 import pandas as pd
 import pandera.pandas as pa
+from omegaconf import OmegaConf
 from pandera.typing.pandas import Series
 from pydantic import (
     AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
+    NonNegativeFloat,
+    NonNegativeInt,
+    PositiveFloat,
     PositiveInt,
     field_validator,
     model_validator,
@@ -24,11 +28,116 @@ from torch import Tensor
 
 SPLITS = ("train", "val", "test")
 Split = Literal["train", "val", "test"]
+Determinism = Literal["strict", "warn", "off"]
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 class _Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+# --- Run configuration: one field per Hydra group, so a misspelled key is an error ---
+
+
+class HardwareSettings(_Contract):
+    device: Literal["cpu", "mps", "cuda"]
+    amp: Literal["off", "fp16", "bf16"]
+    batch_size: PositiveInt
+    grad_accum_steps: PositiveInt
+    num_workers: NonNegativeInt
+
+
+class DataSettings(_Contract):
+    """`synthetic` data is generated. `shards` are described by a manifest."""
+
+    kind: Literal["synthetic", "shards"]
+    manifest: str | None = None
+    root: str | None = None
+    num_train: PositiveInt | None = None
+    num_val: PositiveInt | None = None
+    missing_prob: Annotated[float, Field(ge=0, lt=1)] = 0.0
+    num_classes: Annotated[int, Field(ge=2)]
+    modality_dims: Annotated[dict[str, PositiveInt], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def _has_what_its_kind_needs(self) -> Self:
+        needed = ("num_train", "num_val") if self.kind == "synthetic" else ("manifest", "root")
+        missing = [name for name in needed if getattr(self, name) is None]
+        if missing:
+            raise ValueError(f"data.kind={self.kind} also needs {missing}")
+        return self
+
+
+class ModelSettings(_Contract):
+    """`trivial` ignores the inputs. It is the baseline every model has to beat."""
+
+    kind: Literal["multimodal", "trivial"]
+    embed_dim: PositiveInt
+    hidden_dim: PositiveInt
+    fusion: Literal["mean", "gated"]
+
+
+class TrainSettings(_Contract):
+    max_steps: PositiveInt
+    learning_rate: PositiveFloat
+    weight_decay: NonNegativeFloat
+    grad_clip: PositiveFloat
+    alignment_weight: NonNegativeFloat
+    modality_dropout: Annotated[float, Field(ge=0, lt=1)]
+    log_every: PositiveInt
+    checkpoint_every: PositiveInt
+
+
+class TrackingSettings(_Contract):
+    backend: Literal["local", "wandb", "mlflow"]
+    enabled: bool
+    mode: Literal["online", "offline"] = "offline"
+    project: str
+
+
+class StorageSettings(_Contract):
+    kind: Literal["local", "hf_hub"]
+    data_root: str
+    manifest_dir: str
+    repo_id: str | None = None
+    revision: str = "main"
+    private: bool = True
+
+
+class RunConfig(_Contract):
+    """Everything `scripts/train.py` accepts."""
+
+    seed: NonNegativeInt
+    determinism: Determinism
+    resume: str | None = None
+    hardware: HardwareSettings
+    data: DataSettings
+    model: ModelSettings
+    train: TrainSettings
+    tracking: TrackingSettings
+    storage: StorageSettings
+
+
+# --- Data ---
+
+
+class DatasetLicense(_Contract):
+    """What you may do with one dataset."""
+
+    spdx_license: Annotated[str, Field(min_length=1)]
+    training_allowed: bool
+    source: Annotated[str, Field(min_length=1)]
+    clause: Annotated[str, Field(min_length=1)]  # the sentence that allows or forbids training
+
+
+def check_training_allowed(name: str, registry: Path) -> None:
+    """Raise unless the registry says that this dataset may be used for training."""
+    entries: Any = OmegaConf.to_container(OmegaConf.load(registry)) if registry.is_file() else {}
+    if name not in entries:
+        raise PermissionError(f"{name} has no entry in {registry}: record its license first")
+    entry = DatasetLicense.model_validate(entries[name])
+    if not entry.training_allowed:
+        raise PermissionError(f"{name} may not be used for training: {entry.clause}")
 
 
 class ShardEntry(_Contract):
@@ -52,9 +161,12 @@ class ShardEntry(_Contract):
 
 
 class DatasetManifest(_Contract):
-    """A versioned list of shards. Manifests are committed; shards are not."""
+    """A versioned list of shards. Manifests are committed; shards are not.
 
-    schema_version: Literal[1] = 1
+    Version 2 added `group_id` to every sample.
+    """
+
+    schema_version: Literal[2] = 2
     name: Annotated[str, Field(min_length=1)]
     version: Annotated[str, Field(min_length=1)]
     created_at: AwareDatetime
@@ -114,9 +226,13 @@ class MultimodalBatchSpec(_Contract):
 
 
 class SampleTable(pa.DataFrameModel):
-    """One row per sample. Rename the `has_*` columns to match your modalities."""
+    """One row per sample. Rename the `has_*` columns to match your modalities.
+
+    `group_id` is the independent unit: the animal, patient, session or video a sample is from.
+    """
 
     sample_id: Series[str] = pa.Field(nullable=False, str_length={"min_value": 1})
+    group_id: Series[str] = pa.Field(nullable=False, str_length={"min_value": 1})
     split: Series[str] = pa.Field(nullable=False, isin=list(SPLITS))
     has_image: Series[bool] = pa.Field(nullable=False)
     has_text: Series[bool] = pa.Field(nullable=False)

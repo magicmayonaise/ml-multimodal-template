@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: {{ license }}
 # NVIDIA GPU with 8 GB, such as an RTX 2070. Turing has no native bf16, so AMP uses fp16.
 # Effective batch size: batch_size * grad_accum_steps = 64.
+determinism: warn
+
 hardware:
   device: cuda
   amp: fp16

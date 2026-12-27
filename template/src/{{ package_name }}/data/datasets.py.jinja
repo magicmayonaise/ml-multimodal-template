@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import tarfile
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
@@ -21,13 +23,20 @@ from torch import Tensor
 from torch.utils.data import Dataset
 
 from {{ package_name }}.contracts import DatasetManifest, Split
-from {{ package_name }}.data.manifests import verify_manifest_checksums
+from {{ package_name }}.data.manifests import (
+    check_no_split_leakage,
+    verify_manifest_checksums,
+)
 
 
 class Sample(TypedDict):
-    """One example. A modality that is absent from `inputs` is missing."""
+    """One example. A modality that is absent from `inputs` is missing.
+
+    `group_id` names the independent unit the sample comes from, such as an animal or a video.
+    """
 
     sample_id: str
+    group_id: str
     inputs: dict[str, Tensor]
     target: int
 
@@ -45,15 +54,19 @@ class SyntheticMultimodalDataset(Dataset[Sample]):
         split: Split = "train",
         missing_prob: float = 0.0,
         noise: float = 0.5,
+        samples_per_group: int = 4,
     ) -> None:
         if num_samples < 1:
             raise ValueError("num_samples must be positive")
+        if samples_per_group < 1:
+            raise ValueError("samples_per_group must be positive")
         if not 0.0 <= missing_prob < 1.0:
             raise ValueError("missing_prob must be in [0, 1)")
         # Every split shares the prototypes but draws its own samples.
         shared = torch.Generator().manual_seed(seed)
         own = torch.Generator().manual_seed(seed + 1 + ("train", "val", "test").index(split))
         self.split = split
+        self.samples_per_group = samples_per_group
         self.targets = torch.randint(num_classes, (num_samples,), generator=own)
         self.features: dict[str, Tensor] = {}
         for name, dim in modality_dims.items():
@@ -75,7 +88,10 @@ class SyntheticMultimodalDataset(Dataset[Sample]):
             if self.present[index, column]
         }
         return Sample(
-            sample_id=f"{self.split}-{index:06d}", inputs=inputs, target=int(self.targets[index])
+            sample_id=f"{self.split}-{index:06d}",
+            group_id=f"{self.split}-group-{index // self.samples_per_group:05d}",
+            inputs=inputs,
+            target=int(self.targets[index]),
         )
 
 
@@ -133,10 +149,32 @@ class ShardDataset(Dataset[Sample]):
         return samples
 
 
+def check_dataset_leakage(manifest: DatasetManifest, root: Path) -> None:
+    """Read every shard, and raise if an ID, a group or identical content spans splits."""
+    rows: list[dict[str, str]] = []
+    for shard in manifest.shards:
+        reader = read_parquet_shard if shard.format == "parquet" else read_webdataset_shard
+        for sample in reader(root / shard.path, tuple(manifest.modality_dims)):
+            digest = hashlib.sha256()
+            for name in sorted(sample["inputs"]):
+                digest.update(name.encode())
+                digest.update(sample["inputs"][name].numpy().tobytes())
+            rows.append(
+                {
+                    "sample_id": sample["sample_id"],
+                    "group_id": sample["group_id"],
+                    "split": shard.split,
+                    "content": digest.hexdigest(),
+                }
+            )
+    check_no_split_leakage(pd.DataFrame(rows), content_col="content")
+
+
 def write_parquet_shard(samples: Sequence[Sample], path: Path, modalities: Sequence[str]) -> None:
     """Write one row per sample, with a null feature list for a missing modality."""
     columns: dict[str, pa.Array] = {
         "sample_id": pa.array([s["sample_id"] for s in samples], pa.string()),
+        "group_id": pa.array([s["group_id"] for s in samples], pa.string()),
         "target": pa.array([s["target"] for s in samples], pa.int64()),
     }
     for name in modalities:
@@ -149,13 +187,21 @@ def write_parquet_shard(samples: Sequence[Sample], path: Path, modalities: Seque
 
 def read_parquet_shard(path: Path, modalities: Sequence[str]) -> Iterator[Sample]:
     """Read a shard in the layout that `write_parquet_shard` produces."""
-    for row in pq.read_table(path, columns=["sample_id", "target", *modalities]).to_pylist():
+    columns = ["sample_id", "group_id", "target", *modalities]
+    for row in pq.read_table(path, columns=columns).to_pylist():
+        if not row["group_id"]:
+            raise ValueError(f"{path}: sample {row['sample_id']!r} has no group_id")
         inputs = {
             name: torch.tensor(row[name], dtype=torch.float32)
             for name in modalities
             if row[name] is not None
         }
-        yield Sample(sample_id=row["sample_id"], inputs=inputs, target=int(row["target"]))
+        yield Sample(
+            sample_id=row["sample_id"],
+            group_id=row["group_id"],
+            inputs=inputs,
+            target=int(row["target"]),
+        )
 
 
 def write_webdataset_shard(samples: Iterable[Sample], path: Path) -> None:
@@ -166,7 +212,8 @@ def write_webdataset_shard(samples: Iterable[Sample], path: Path) -> None:
             key = sample["sample_id"]
             if not key or any(char in key for char in "./\\"):
                 raise ValueError(f"sample_id cannot be a WebDataset key: {key!r}")
-            _add_member(tar, f"{key}.json", json.dumps({"target": sample["target"]}).encode())
+            label = {"group_id": sample["group_id"], "target": sample["target"]}
+            _add_member(tar, f"{key}.json", json.dumps(label).encode())
             for name, tensor in sample["inputs"].items():
                 buffer = io.BytesIO()
                 np.save(buffer, tensor.numpy(), allow_pickle=False)
@@ -184,20 +231,24 @@ def read_webdataset_shard(path: Path, modalities: Sequence[str]) -> Iterator[Sam
             key, _, suffix = member.name.partition(".")
             if current is None or current["sample_id"] != key:
                 if current is not None:
-                    yield _with_target(current)
-                current = Sample(sample_id=key, inputs={}, target=-1)
+                    yield _complete(current)
+                current = Sample(sample_id=key, group_id="", inputs={}, target=-1)
             if suffix == "json":
-                current["target"] = int(json.load(file)["target"])
+                label = json.load(file)
+                current["target"] = int(label["target"])
+                current["group_id"] = str(label.get("group_id") or "")
             elif suffix.endswith(".npy") and suffix.removesuffix(".npy") in modalities:
                 array = np.load(io.BytesIO(file.read()), allow_pickle=False)
                 current["inputs"][suffix.removesuffix(".npy")] = torch.from_numpy(array).float()
     if current is not None:
-        yield _with_target(current)
+        yield _complete(current)
 
 
-def _with_target(sample: Sample) -> Sample:
+def _complete(sample: Sample) -> Sample:
     if sample["target"] < 0:
         raise ValueError(f"sample {sample['sample_id']!r} has no target")
+    if not sample["group_id"]:
+        raise ValueError(f"sample {sample['sample_id']!r} has no group_id")
     return sample
 
 

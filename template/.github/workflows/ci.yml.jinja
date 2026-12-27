@@ -22,25 +22,15 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - name: Check that uv.lock is committed and current
-        run: |
-          if [ -f uv.lock ]; then
-            uv lock --check
-          else
-            echo "::warning::uv.lock is not committed, so this run is not reproducible."
-          fi
-      - run: uv sync --extra cpu{% if include_edge_deploy %} --extra edge{% endif %} --group dev
+      # --locked fails if uv.lock is missing or outdated, instead of quietly changing it.
+      - run: uv sync --locked --extra cpu{% if include_edge_deploy %} --extra edge{% endif %} --group dev
       - name: Check that the CPU build of PyTorch is installed
-        run: uv run python -c "import torch; assert '+cpu' in torch.__version__, torch.__version__"
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run basedpyright src/
-      - run: uv run pytest
-      - name: Smoke train
-        run: uv run python scripts/train.py hardware=cpu_smoke data=dev_tiny
+        run: uv run --no-sync python -c "import torch; assert '+cpu' in torch.__version__, torch.__version__"
+      # The same command that you run locally.
+      - run: uvx --from rust-just just ci
 {%- if include_curator %}
       - name: Test curation
-        run: uv --directory curation run pytest
+        run: uvx --from rust-just just test-curation
 {%- endif %}
       - run: uv cache prune --ci
 

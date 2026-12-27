@@ -2,6 +2,10 @@
 
 {{ description }}
 
+## Results
+
+_No results yet._ Paste the table from `just evaluate` here, with its notes and the number of groups and seeds. Always include the trivial baseline.
+
 ## Setup
 
 You need [uv](https://docs.astral.sh/uv/) and [just](https://just.systems) (`uv tool install rust-just`).
@@ -11,7 +15,7 @@ just setup       # CPU or Apple Silicon
 just setup-gpu   # NVIDIA GPU on Linux, WSL2 or Windows (CUDA 13.2 wheels)
 ```
 
-Then commit `uv.lock`, so that every machine and CI use the same versions.
+Then commit `uv.lock`. Every machine then uses the same versions, and CI fails without it.
 
 Do not run a bare `uv sync`: PyTorch comes from the `cpu` or `cuda` extra, so a bare sync removes it. If that happens, run `just setup` or `just setup-gpu` again.
 
@@ -19,11 +23,12 @@ Do not run a bare `uv sync`: PyTorch comes from the `cpu` or `cuda` extra, so a 
 
 | Command | What it does |
 | --- | --- |
-| `just check` | Lint, check formatting and type-check |
+| `just ci` | Run everything that CI runs |
+| `just check` | Lint, formatting, types and import layers |
 | `just fix` | Fix lint and formatting |
 | `just test` | Run the CPU tests |
 | `just test-gpu` | Run every test, including GPU tests |
-| `just smoke` | Train for two steps end to end |
+| `just smoke` | Train the trivial baseline and the model for two steps, then compare them |
 | `just evaluate ...` | Compare two prediction files |
 {%- if include_curator %}
 | `just curate` | Build shards and a manifest in `curation/` |
@@ -50,8 +55,11 @@ Each run writes a folder in `runs/<date>/<time>/`:
 
 - `provenance.json`: git commit, config, lockfile and data hashes, and hardware
 - `metrics.jsonl` and `summary.md`: training log and results
-- `predictions.jsonl`: one score per validation sample
+- `predictions_val.jsonl`: predictions and scores per validation sample, with its group
 - `model.pt`: weights
+- `checkpoint.pt`: everything needed to continue the run
+
+Continue a run, or train it for longer, with the same settings plus `resume=runs/<date>/<time>/checkpoint.pt`.
 {% if experiment_tracker == 'wandb' %}
 Weights & Biases logs offline into the same folder and needs no account. Upload a run with `uv run wandb sync <folder>`, or log live with `tracking.mode=online`.
 {% elif experiment_tracker == 'mlflow' %}
@@ -60,17 +68,23 @@ MLflow logs into `mlflow.db` in the same folder. Set `MLFLOW_TRACKING_URI` to us
 ## Compare two runs
 
 ```bash
-just evaluate --baseline-preds runs/A/predictions.jsonl --candidate-preds runs/B/predictions.jsonl
+just evaluate --group-col group_id --baseline-preds runs/A/predictions_val.jsonl --candidate-preds runs/B/predictions_val.jsonl
 ```
 
-This writes a Markdown table and a JSON file to `reports/eval/`. The paired bootstrap test needs at least 30 samples: below that its p-value is unreliable, so the report shows a warning and never marks the result as significant. Scores must be higher-is-better.
+This writes a Markdown report and a JSON file to `reports/eval/`.
+
+- `--group-col` names the independent unit. Samples from one animal, patient or video are not independent, and ignoring that makes noise look significant. Use `--independent-samples` only if no two samples share a source.
+- The test needs at least 6 groups. The report adds a note below 30 groups, and when the differences are skewed.
+- Add `--lower-is-better <metric>` for a loss.
+
+Compare every model with the trivial baseline first: `experiment=exp_000_trivial`.
 
 ## Use your own data
 
-1. {% if include_curator %}Run `just curate`, or write{% else %}Write{% endif %} Parquet or WebDataset shards to `data/curated/`, in the layout of `write_parquet_shard` in `src/{{ package_name }}/data/datasets.py`.
-2. Commit a manifest to `data/manifests/`. It lists every shard with its SHA-256.
+1. {% if include_curator %}Run `just curate`, or write{% else %}Write{% endif %} Parquet or WebDataset shards to `data/curated/`, in the layout of `write_parquet_shard` in `src/{{ package_name }}/data/datasets.py`. Every sample needs a `group_id`.
+2. Commit a manifest to `data/manifests/`. It lists every shard with its SHA-256. Record the license in `data/manifests/licenses.yaml`.
 3. Set `modality_dims` and `num_classes` in `configs/data/multimodal_v1.yaml`.
-4. Train with `data=multimodal_v1`. Changed or missing shards stop the run.
+4. Train with `data=multimodal_v1`. The run stops if a shard is missing or changed, if a group is in two splits, or if the license does not allow training.
 {% if include_hf_sync %}
 To share shards through the Hugging Face Hub, see `scripts/sync_hf.py`. Uploads are private unless you change `configs/storage/hf_hub.yaml`.
 {% endif %}

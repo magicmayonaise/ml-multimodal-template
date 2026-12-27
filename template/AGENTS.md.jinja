@@ -7,9 +7,7 @@ This file is the single source of truth for working in this repository.
 Run these before you say a change is done:
 
 ```bash
-just check
-just test
-just smoke
+just ci   # check, test and smoke: the same command as in CI
 ```
 
 Run `just test-gpu` as well if you change the training loop and a GPU is available.
@@ -36,9 +34,14 @@ Run `just test-gpu` as well if you change the training loop and a GPU is availab
 {%- if include_curator %}
 - **Curation:** run it with `just curate`. Do not add `[tool.uv.workspace]`: it would break `uv sync` on macOS.
 {%- endif %}
+- **Layers:** `training` → `eval` → `models` → `data` → `contracts` → `utils`. Import only from layers further right. Add new top-level modules to `[tool.importlinter]`.
+- **Groups:** every sample needs a `group_id`, the animal, patient, session or video it comes from. Never invent one to get past an error.
+- **Configuration:** a new option needs a field in `RunConfig` in `contracts.py`. Unknown keys are errors.
+- **Data licenses:** a new dataset needs an entry in `data/manifests/licenses.yaml`. Copy the clause from the real license.
+- **Checks:** fix the code when a check fails. Do not loosen a test or add an ignore without asking.
 - **Determinism:** seed through `seed_everything`, and pass a `torch.Generator` to any new random operation.
 - **Missing modalities:** every encoder takes a mask and returns zeros where it is False. Test new encoders with a modality fully masked.
-- **Ablations:** report the result of `just evaluate`, not only two averages.
+- **Ablations:** compare with `experiment=exp_000_trivial` first. Report the result of `just evaluate --group-col group_id` with all of its notes, not only two averages.
 - **Secrets:** keep them in `.env`, which git ignores.
 
 ## Documents

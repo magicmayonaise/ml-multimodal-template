@@ -3,22 +3,25 @@
 
 python scripts/train.py hardware=cpu_smoke data=dev_tiny
 python scripts/train.py hardware=cuda_8gb experiment=exp_001_baseline
+python scripts/train.py hardware=mps resume=runs/<date>/<time>/checkpoint.pt
 """
 
 from pathlib import Path
-from typing import Any, cast
 
 import hydra
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf
 
+from {{ package_name }}.contracts import RunConfig
 from {{ package_name }}.training.loop import run_experiment
 
 
 @hydra.main(version_base="1.3", config_path="../configs", config_name="train")
 def main(cfg: DictConfig) -> None:
+    # Check the whole config first, before any data, model or GPU work.
+    raw = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
+    config = RunConfig.model_validate(raw)
     run_dir = Path(HydraConfig.get().runtime.output_dir)
-    config = cast("dict[str, Any]", OmegaConf.to_container(cfg, resolve=True))
     for key, value in run_experiment(config, run_dir).items():
         print(f"{key}: {value}")
     print(f"run_dir: {run_dir}")

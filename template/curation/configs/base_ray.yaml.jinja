@@ -13,6 +13,7 @@ ray:
 
 source:
   num_records: 256
+  records_per_group: 4 # such as frames per animal
   num_classes: 4
   seed: 0
 
@@ -20,6 +21,7 @@ modality_dims:
   image: 32
   text: 16
 
+# Whole groups go to one split, so the shares are approximate.
 splits:
   train: 0.8
   val: 0.1

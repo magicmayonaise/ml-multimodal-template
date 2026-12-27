@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: {{ license }}
+"""The baseline that every model has to beat."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+import torch
+from torch import Tensor
+
+from {{ package_name }}.models.system import MultimodalSystem, SystemOutput
+
+
+class TrivialBaseline(MultimodalSystem):
+    """Predict the class frequencies of the training data and ignore the inputs.
+
+    It has the interface of the real model, so both go through the same code.
+    """
+
+    def fit(self, targets: Tensor) -> None:
+        # Add-one smoothing: a class that is absent from training keeps a finite score.
+        counts = torch.bincount(targets.cpu(), minlength=self.spec.num_classes) + 1
+        weight, bias = self.head.proj.weight, self.head.proj.bias
+        with torch.no_grad():
+            weight.zero_()
+            bias.copy_((counts / counts.sum()).log().to(bias.device))
+
+    def forward(self, inputs: Mapping[str, Tensor], masks: Mapping[str, Tensor]) -> SystemOutput:
+        self.spec.check(inputs, masks)
+        size = next(iter(inputs.values())).shape[0]
+        width = self.head.proj.in_features
+        embedding = self.head.proj.weight.new_zeros(size, width)
+        per_modality = embedding.new_zeros(size, len(self.modalities), width)
+        return SystemOutput(self.head(embedding), embedding, per_modality)

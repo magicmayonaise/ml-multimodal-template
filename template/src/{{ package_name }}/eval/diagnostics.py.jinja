@@ -13,14 +13,19 @@ def embedding_std(embeddings: Tensor) -> float:
     return float(_prepare(embeddings).std(dim=0, correction=0).mean())
 
 
-def effective_rank(embeddings: Tensor) -> float:
-    """Exponential of the entropy of the normalized singular values (RankMe).
+def effective_rank(embeddings: Tensor, *, center: bool = True) -> float:
+    """Exponential of the entropy of the normalized singular values.
 
-    Ranges from 1, when all embeddings lie on one line, to min(n, d). All zeros give 0.
+    Ranges from 1, when the embeddings vary along one line, to min(n - 1, d). Identical
+    embeddings give 0. Without centering (`center=False`, as in RankMe), a shared offset
+    hides healthy variation: 64 isotropic dimensions around a mean of 20 score about 6.
     """
-    singular_values = torch.linalg.svdvals(_prepare(embeddings))
+    prepared = _prepare(embeddings)
+    if center:
+        prepared = prepared - prepared.mean(dim=0, keepdim=True)
+    singular_values = torch.linalg.svdvals(prepared)
     total = singular_values.sum()
-    if total <= 0:
+    if total <= 1e-9 * max(1.0, float(_prepare(embeddings).abs().max())):
         return 0.0
     return float(torch.exp(torch.special.entr(singular_values / total).sum()))
 

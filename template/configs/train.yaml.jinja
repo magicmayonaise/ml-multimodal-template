@@ -11,7 +11,8 @@ defaults:
   - hardware: ???
 
 seed: 42
-deterministic: true
+determinism: strict # strict | warn | off
+resume: null # path to a checkpoint.pt
 
 train:
   max_steps: 1000
@@ -21,6 +22,7 @@ train:
   alignment_weight: 0.0
   modality_dropout: 0.0
   log_every: 10
+  checkpoint_every: 100
 
 tracking:
   backend: {{ experiment_tracker }}
