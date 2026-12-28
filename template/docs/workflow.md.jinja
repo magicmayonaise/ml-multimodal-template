@@ -1,6 +1,6 @@
 # Workflow
 
-How to run this project from an idea to a result you can defend. Read [The everyday loop](#the-everyday-loop) once, then open the scenario you are in.
+How to run this project from an idea to a result you can defend. Read [The everyday loop](#the-everyday-loop) once, then open the scenario you are in. [daily-card.md](daily-card.md) is the one-page version for every day.
 
 | Core research loop | When things go wrong | Teamwork and upkeep |
 | --- | --- | --- |
@@ -18,16 +18,16 @@ The commands use `hardware=cuda_8gb`. Replace it with your profile: `mps`, `clou
 
 ```mermaid
 flowchart LR
-  frame["1 Frame<br/>specs/, issue"] --> branch["2 Branch"]
-  branch --> test["3 Test first"]
+  branch["1 Branch"] --> frame["2 Frame<br/>specs/, issue"]
+  frame --> test["3 Test first"]
   test --> check["4 just ci"]
   check -- red --> test
   check -- green --> commit["5 Commit, then train"]
   commit --> evaluate["6 just evaluate<br/>on val"]
   evaluate -- not better --> frame
-  evaluate -- better --> review["7 Review and merge"]
-  review --> record["8 Record<br/>reports/, docs/adr/"]
-  record --> frame
+  evaluate -- better --> record["7 Record<br/>reports/, docs/adr/"]
+  record --> review["8 Review and merge"]
+  review -- next question --> branch
 
   classDef plan fill:#cba6f7,stroke:#1e1e2e,color:#1e1e2e
   classDef build fill:#89b4fa,stroke:#1e1e2e,color:#1e1e2e
@@ -39,14 +39,16 @@ flowchart LR
   class review,record share
 ```
 
-1. **Frame.** Write the question in `specs/INTENT.md`, the requirements in `specs/SPEC.md` and the steps in `specs/PLAN.md`. Open one GitHub issue per step. Decide what result would prove you wrong before you see any result.
-2. **Branch.** One issue, one branch, one pull request: `git switch -c 12-audio-encoder`.
+1. **Branch.** One question, one branch, one pull request. Start from the newest `main`: `git switch main`, `git pull`, then `git switch -c 12-audio-encoder`.
+2. **Frame.** Write the question in `specs/INTENT.md`, the requirements in `specs/SPEC.md` and the steps in `specs/PLAN.md`. Open one GitHub issue per step. Decide what result would prove you wrong before you see any result.
 3. **Test first.** Write a test that fails, make it pass, then tidy up.
-4. **Check.** `just fix`, then `just ci`. This is what CI runs.
+4. **Check.** `just fix`, then `just ci`. CI also scans the git history for keys{% if include_curator %} and runs `just test-curation`{% endif %}.
 5. **Commit, then train.** Every run records the git commit. With uncommitted or untracked files it also records `"dirty": true`, and nobody can rebuild that code. A new report in `reports/` counts too, so commit it before the next run.
 6. **Evaluate on `val`.** Compare with the trivial baseline first, then with your best model so far. Leave the test split alone.
-7. **Review and merge.** Open a draft pull request early, and go through `REVIEW.md` before you ask for a review.
-8. **Record.** Results go to `reports/`. Decisions that should last go to `docs/adr/`.
+7. **Record.** Results go to `reports/`, with the `git.commit` of each run. Decisions that should last go to `docs/adr/`. Do this on the same branch, so the result and the code are merged together.
+8. **Review and merge.** Open a draft pull request early, and go through `REVIEW.md` before you ask for a review. When every check has passed, merge with `gh pr merge --merge --delete-branch`.
+
+> **Warning:** do not squash a branch that holds results. Squashing replaces its commits, so the commit in `provenance.json` is missing from every fresh clone, and nobody can check out the code behind the number.
 
 ## Core research loop
 
@@ -91,14 +93,14 @@ gh pr create --draft --fill
 4. **Write the shards** to `data/curated/` with `write_parquet_shard` from `src/{{ package_name }}/data/datasets.py`. Put whole groups in one split, for example by a hash of the `group_id`.
 5. **Write the manifest** to `data/manifests/` with `DatasetManifest.save`, with the SHA-256 of every shard.
 {%- endif %}
-6. **Point the config at it.** Set the manifest, `modality_dims` and `num_classes` in `configs/data/multimodal_v1.yaml`, or in a copy with a better name.
+6. **Point the config at it.** Copy `configs/data/multimodal_v1.yaml` to a file with the name of your dataset, and set the manifest, `modality_dims` and `num_classes`. Use the same name in the manifest and the license entry. Do not reuse `multimodal_v1`: its license entry already allows training, so your data would pass the license check without anyone reading its license.
 7. **Try it on two steps**, then commit the manifest, the license entry and the config:
 
 ```bash
-uv run python scripts/train.py hardware=cpu_smoke data=multimodal_v1
+uv run python scripts/train.py hardware=cpu_smoke data=<your-dataset>
 ```
 
-**Done when:** the two-step run finishes. It has then checked every checksum, the license, and leakage by ID, group and content.
+**Done when:** the two-step run finishes. It has then checked the license, the checksums of the training and validation shards, and leakage between splits by ID, group and content. It does not notice an ID that repeats inside one split.
 
 **Common mistake:** using the `sample_id` as `group_id` to get past an error. Every p-value after that is wrong.
 
@@ -118,7 +120,9 @@ just evaluate --group-col group_id \
 
 Then open the report in `reports/eval/`, write its Interpretation section, and commit it.
 
-**Done when:** the adjusted p-value is below 0.05, the difference is large enough to matter, and you copied every note.
+**Done when:** the adjusted p-value is below 0.05, the difference is in the right direction and large enough to matter, and you copied every note.
+
+> **Warning:** `yes` under Significant means different, not better. Read the sign of Observed Δ first. On random data, a model that memorized its training set got a clear `yes` for a much **worse** `log_likelihood`. `macro_f1` got a `yes` too, because the trivial baseline always picks one class. Look at `accuracy` and `log_likelihood` together.
 
 **If the model loses:** look at `metrics.jsonl` first. A loss that does not fall points to the learning rate or the data. A loss that falls while the validation score stays low points to overfitting. `tests/test_overfit_one_batch.py` shows whether the model can learn at all.
 
@@ -169,7 +173,8 @@ just evaluate --group-col group_id \
 
 1. Paste the tables into the Results section of `README.md`, with the notes and the number of groups and seeds.
 2. Fill in `docs/model_card.md`, including what does not work.
-3. Tag the commit: `git tag -a v1.0.0 -m "First result"`, then `git push origin v1.0.0`.
+3. Tag the commit that the runs recorded, which is usually older than your newest one. Take it from `git.commit` in `provenance.json`: `git tag -a v1.0.0 1a2b3c4 -m "First result"`, then `git push origin v1.0.0`.
+4. Copy `provenance.json` and `.hydra/overrides.yaml` of the runs next to the report. Git ignores `runs/`, so they exist only on your machine.
 
 **Done when:** someone else can go from the README table to the commit, the config and the data version.
 
@@ -229,7 +234,7 @@ uv run python scripts/train.py hardware=cuda_8gb data=multimodal_v1 \
   resume=runs/2026-01-31/14-05-09/checkpoint.pt
 ```
 
-The result goes to a new run folder. The run stops if a training option such as the learning rate changed. It does **not** notice a different batch size or dataset, so keep those the same yourself.
+The result goes to a new run folder. If the command sets `hydra.run.dir`, give it a new name. Resume a seed sweep one seed at a time, without `-m`. The run stops if a training option such as the learning rate changed. It does **not** notice a different batch size or dataset, so keep those the same yourself.
 
 **Out of memory:** halve the batch and double the accumulation. The effective batch size stays the same:
 
@@ -263,7 +268,9 @@ uv sync --locked --extra cuda --group dev     # or `--extra cpu`
 uv run python scripts/train.py hardware=cuda_8gb data=multimodal_v1 data.root=/path/to/project/data/curated
 ```
 
-Take the options from `.hydra/overrides.yaml` of the old run. Do not run `just setup` here: it would point the commit hooks of your main folder at this copy. Remove the copy later with `git worktree remove ../repro`.
+Take the options from `.hydra/overrides.yaml` of the old run. Do not run `just setup` here: it would point the commit hooks of your main folder at this copy. If git does not know the commit, its branch was squashed: `git fetch origin pull/12/head` brings it back from the pull request.
+
+> **Warning:** `git worktree remove ../repro` deletes the copy and every run inside it without asking, because git ignores `runs/`. Copy the run you want to keep first.
 
 **Done when:** the numbers match, or you can name the field that explains the difference.
 
@@ -296,6 +303,7 @@ docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --re
 | --- | --- | --- |
 | Narrow, around 0 | The methods perform about the same | Keep the simpler one |
 | Wide, includes 0 | The data cannot tell | Collect more **groups**. More samples per group help little |
+| Excludes 0, on the worse side | The change hurts | Record it, and keep the baseline |
 | Excludes 0, with a note on few or skewed groups | There is some evidence | Quote the note, and collect more groups |
 | Significant for data, but the seed interval includes 0 | It depends on the seed | Add seeds, and plan the number in advance |
 
@@ -360,7 +368,7 @@ Shards never change. A change is a new version:
 
 To score an old run, restore its manifest first: `git restore --source=1a2b3c4 data/manifests/<name>.json`, with the commit from its `provenance.json`. This overwrites uncommitted changes to that file.
 
-**Common mistake:** a quick fix in one shard. The checksum then stops every run, on every machine.
+**Common mistake:** a quick fix in one shard. In a training or validation shard, the checksum stops every run. In a test shard, you only find out at the very end.
 
 ### Add an encoder or a modality
 

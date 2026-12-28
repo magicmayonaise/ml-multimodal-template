@@ -141,11 +141,19 @@ def test_workflow_guide_matches_the_project(tmp_path: Path, answers: dict[str, b
     """A guide that names a missing command, file or option is worse than none."""
     project = render(tmp_path / "p", **answers)
     guide = (project / "docs" / "workflow.md").read_text(encoding="utf-8")
+    card = (project / "docs" / "daily-card.md").read_text(encoding="utf-8")
     justfile = (project / "justfile").read_text(encoding="utf-8")
 
     recipes = set(re.findall(r"^([a-z][a-z-]*)(?: \*ARGS)?:", justfile, re.M))
     used = set(re.findall(r"(?:^|`)just ([a-z][a-z-]*)", guide, re.M))
     assert {"ci", "evaluate", "predict"} <= used <= recipes
+    on_card = set(re.findall(r"`just ([a-z][a-z-]*)", card))
+    assert {"ci", "evaluate"} <= on_card <= recipes
+
+    # The guide and its one-page version have to name the same steps in the same order.
+    loop = re.findall(r"^\d\. \*\*([A-Z][a-z]+)", guide.split("## Core research loop")[0], re.M)
+    assert re.findall(r"^\| \d ([A-Z][a-z]+)", card, re.M) == loop
+    assert len(loop) == 8
 
     paths = re.findall(r"`([\w.-]+/[\w./-]*|[\w-]+\.(?:md|toml|lock))`", guide)
     made_later = {".hydra/overrides.yaml", "uv.lock", "deploy/model.onnx", "scripts/export_onnx.py"}
