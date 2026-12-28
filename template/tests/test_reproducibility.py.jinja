@@ -23,7 +23,11 @@ from {{ package_name }}.data.datasets import (
     SyntheticMultimodalDataset,
 )
 from {{ package_name }}.models.system import MultimodalSystem
-from {{ package_name }}.training.loop import TrainConfig, run_experiment, train
+from {{ package_name }}.training.loop import (
+    TrainConfig,
+    run_experiment,
+    train,
+)
 from {{ package_name }}.utils.hashing import compute_sha256
 from {{ package_name }}.utils.reproducibility import (
     capture_provenance,

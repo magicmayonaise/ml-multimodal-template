@@ -136,6 +136,35 @@ def test_projects_start_neutral(tmp_path: Path) -> None:
     assert not found
 
 
+@pytest.mark.parametrize("answers", [MINIMAL, FULL], ids=["minimal", "full"])
+def test_workflow_guide_matches_the_project(tmp_path: Path, answers: dict[str, bool]) -> None:
+    """A guide that names a missing command, file or option is worse than none."""
+    project = render(tmp_path / "p", **answers)
+    guide = (project / "docs" / "workflow.md").read_text(encoding="utf-8")
+    justfile = (project / "justfile").read_text(encoding="utf-8")
+
+    recipes = set(re.findall(r"^([a-z][a-z-]*)(?: \*ARGS)?:", justfile, re.M))
+    used = set(re.findall(r"(?:^|`)just ([a-z][a-z-]*)", guide, re.M))
+    assert {"ci", "evaluate", "predict"} <= used <= recipes
+
+    paths = re.findall(r"`([\w.-]+/[\w./-]*|[\w-]+\.(?:md|toml|lock))`", guide)
+    made_later = {".hydra/overrides.yaml", "uv.lock", "deploy/model.onnx", "scripts/export_onnx.py"}
+    assert len(paths) > 20
+    assert not [p for p in paths if p not in made_later and not (project / p).exists()]
+
+    choices = re.findall(r"\b(hardware|experiment|data|model|storage)=(\w+)", guide)
+    assert not [c for c in choices if not (project / "configs" / c[0] / f"{c[1]}.yaml").is_file()]
+
+    headings = {
+        re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-")
+        for h in re.findall(r"^#+ (.+)", guide, re.M)
+    }
+    links = set(re.findall(r"\]\(#([^)]+)\)", guide))
+    assert links <= headings
+    scenarios = re.findall(r"^### (.+)", guide, re.M)
+    assert all(f"[{title}](#" in guide for title in scenarios)
+
+
 def test_awkward_text_is_escaped(tmp_path: Path) -> None:
     text = 'Say "hi" & 5 < 6 \\ naïve \U0001f600'
     project = render(tmp_path / "p", description=text, author_name="Zoë O'Neil")
@@ -302,6 +331,27 @@ def test_minimal_project_works(tmp_path: Path) -> None:
     # A forgotten hardware profile is an error, not a silent two-step run.
     message = run(project, "uv", "run", "--no-sync", "python", "scripts/train.py", ok=False)
     assert "hardware" in message and "cpu_smoke" in message
+
+    # Two methods over several seeds, on data that no choice was based on.
+    for name, choice in (("a", "exp_000_trivial"), ("b", "exp_001_baseline")):
+        sweep = ("-m", "seed=1,2,3,4,5", f"hydra.sweep.dir=runs/sweeps/{name}")
+        train(project, "hardware=cpu_smoke", f"experiment={choice}", *sweep)
+        for folder in sorted((project / "runs" / "sweeps" / name).glob("*/")):
+            run_dir = folder.relative_to(project).as_posix()
+            run(project, "just", "predict", "--run", run_dir, "--split", "test")
+    files = {
+        name: [
+            path.as_posix() for path in project.glob(f"runs/sweeps/{name}/*/predictions_test.jsonl")
+        ]
+        for name in ("a", "b")
+    }
+    report = run(
+        project,
+        *("just", "evaluate", "--group-col", "group_id", "--out-report", "runs/sweeps/report.md"),
+        *("--baseline-preds", *files["a"], "--candidate-preds", *files["b"]),
+    )
+    assert "Samples: 64, in 16 independent groups" in report
+    assert "Seeds: 1, 2, 3, 4, 5" in report
 
     for name, shift in (("a", 0.0), ("b", 0.2)):
         rows = [

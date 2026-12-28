@@ -21,6 +21,8 @@ Do not run a bare `uv sync`: PyTorch comes from the `cpu` or `cuda` extra, so a 
 
 ## Everyday commands
 
+New here, or something went wrong? [docs/workflow.md](docs/workflow.md) shows what to do, step by step.
+
 | Command | What it does |
 | --- | --- |
 | `just ci` | Run everything that CI runs |
@@ -29,7 +31,8 @@ Do not run a bare `uv sync`: PyTorch comes from the `cpu` or `cuda` extra, so a 
 | `just test` | Run the CPU tests |
 | `just test-gpu` | Run every test, including GPU tests |
 | `just smoke` | Train the trivial baseline and the model for two steps, then compare them |
-| `just evaluate ...` | Compare two prediction files |
+| `just predict ...` | Score a finished run on another split, such as `test` |
+| `just evaluate ...` | Compare two runs, or two methods over several seeds |
 {%- if include_curator %}
 | `just curate` | Build shards and a manifest in `curation/` |
 | `just test-curation` | Test the curation pipeline |
@@ -78,6 +81,14 @@ This writes a Markdown report and a JSON file to `reports/eval/`.
 - Add `--lower-is-better <metric>` for a loss.
 
 Compare every model with the trivial baseline first: `experiment=exp_000_trivial`.
+
+To claim that a method is better, compare at least 5 seeds. Pass one file per seed on each side, and the report adds a table on how much the difference varies between seeds. Score the held-out test data once, at the very end:
+
+```bash
+just predict --run runs/<date>/<time> --split test
+```
+
+[docs/workflow.md](docs/workflow.md) shows both from start to finish.
 
 ## Use your own data
 

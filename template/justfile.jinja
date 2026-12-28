@@ -67,7 +67,7 @@ ci: check test smoke
 predict *ARGS: _env
     uv run python scripts/predict.py {% raw %}{{ ARGS }}{% endraw %}
 
-# Compare two prediction files with a paired significance test
+# Compare two runs, or two methods over several seeds, with a paired significance test
 evaluate *ARGS: _env
     uv run python scripts/evaluate.py {% raw %}{{ ARGS }}{% endraw %}
 {% if include_curator %}

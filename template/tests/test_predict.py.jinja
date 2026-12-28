@@ -13,7 +13,10 @@ import pytest
 from conftest import DIMS, NUM_CLASSES, load_config
 
 from {{ package_name }}.contracts import SPLITS, DatasetManifest, ShardEntry
-from {{ package_name }}.data.datasets import SyntheticMultimodalDataset, write_parquet_shard
+from {{ package_name }}.data.datasets import (
+    SyntheticMultimodalDataset,
+    write_parquet_shard,
+)
 from {{ package_name }}.training.loop import run_experiment, score_run
 from {{ package_name }}.utils.hashing import compute_sha256
 

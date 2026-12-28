@@ -12,7 +12,8 @@ data/datasets.py --> data/collators.py --> models/system.py --> training/loop.py
                                                                        |
                                                                        v
                                                 runs/<date>/<time>/predictions_val.jsonl
-                                                                       |
+                                                                       |  scripts/predict.py adds
+                                                                       |  predictions_test.jsonl
                                                                        v
                                                 scripts/evaluate.py --> reports/eval/
 ```
@@ -50,6 +51,8 @@ The test assumes that the differences between two systems are symmetric. When th
 | 100 | 5% | 8% |
 
 The report adds a note when there are fewer than 30 groups or when the differences are skewed. Repeat that note wherever you quote the result.
+
+With several seeds, each sample's scores are averaged over the seeds before the test, so 5 seeds do not count as 5 times the data. How much the difference varies between seeds is a separate question, with its own table. It uses a paired t-interval, because swapping labels cannot reach p < 0.05 with 5 seeds.
 
 F1 and perplexity are not averages over samples. `paired_test` takes their per-sample counts and recomputes the metric for every resample.
 
