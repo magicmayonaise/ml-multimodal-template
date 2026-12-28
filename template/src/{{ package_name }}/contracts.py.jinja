@@ -48,11 +48,15 @@ class HardwareSettings(_Contract):
 
 
 class DataSettings(_Contract):
-    """`synthetic` data is generated. `shards` are described by a manifest."""
+    """`synthetic` data is generated from `seed`. `shards` are described by a manifest.
+
+    `seed` is separate from the training seed, so every run of a seed sweep sees the same data.
+    """
 
     kind: Literal["synthetic", "shards"]
     manifest: str | None = None
     root: str | None = None
+    seed: NonNegativeInt | None = None
     num_train: PositiveInt | None = None
     num_val: PositiveInt | None = None
     missing_prob: Annotated[float, Field(ge=0, lt=1)] = 0.0
@@ -61,7 +65,8 @@ class DataSettings(_Contract):
 
     @model_validator(mode="after")
     def _has_what_its_kind_needs(self) -> Self:
-        needed = ("num_train", "num_val") if self.kind == "synthetic" else ("manifest", "root")
+        synthetic = self.kind == "synthetic"
+        needed = ("seed", "num_train", "num_val") if synthetic else ("manifest", "root")
         missing = [name for name in needed if getattr(self, name) is None]
         if missing:
             raise ValueError(f"data.kind={self.kind} also needs {missing}")

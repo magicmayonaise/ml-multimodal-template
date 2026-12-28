@@ -7,16 +7,13 @@ import re
 from pathlib import Path
 
 import pytest
-from hydra import compose, initialize_config_dir
+from conftest import CONFIGS, load_config
 from hydra.errors import ConfigCompositionException
-from omegaconf import MissingMandatoryValue, OmegaConf
+from omegaconf import MissingMandatoryValue
 from pydantic import ValidationError
-
-from {{ package_name }}.contracts import RunConfig
 
 pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[1]
-CONFIGS = ROOT / "configs"
 CODE = [path for folder in ("src", "scripts") for path in sorted((ROOT / folder).rglob("*.py"))]
 CHOICES = [
     f"{group.name}={file.stem}"
@@ -26,28 +23,23 @@ CHOICES = [
 ]
 
 
-def load(*overrides: str) -> RunConfig:
-    with initialize_config_dir(str(CONFIGS), version_base="1.3"):
-        cfg = compose("train", overrides=list(overrides))
-    raw = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
-    return RunConfig.model_validate(raw)
-
-
 @pytest.mark.parametrize("choice", CHOICES)
 def test_every_config_file_is_valid(choice: str) -> None:
     hardware = [] if choice.startswith("hardware=") else ["hardware=cpu_smoke"]
-    load(*hardware, choice)
+    load_config(*hardware, choice)
 
 
 def test_config_mistakes_are_errors() -> None:
     with pytest.raises(ConfigCompositionException):
-        load("hardware=cpu_smoke", "train.max_stps=5")
+        load_config("hardware=cpu_smoke", "train.max_stps=5")
     with pytest.raises(ValidationError, match="trian"):
-        load("hardware=cpu_smoke", "+trian.max_steps=5")
+        load_config("hardware=cpu_smoke", "+trian.max_steps=5")
     with pytest.raises(MissingMandatoryValue):
-        load("hardware=cpu_smoke", "data=multimodal_v1", "data.root='???'")
+        load_config("hardware=cpu_smoke", "data=multimodal_v1", "data.root='???'")
+    with pytest.raises(ValidationError, match="also needs"):
+        load_config("hardware=cpu_smoke", "data.seed=null")
     with pytest.raises(ValidationError, match="learning_rate"):
-        load("hardware=cpu_smoke", "train.learning_rate=-1")
+        load_config("hardware=cpu_smoke", "train.learning_rate=-1")
 
 
 def test_python_files_have_a_license_header_and_a_snake_case_name() -> None:

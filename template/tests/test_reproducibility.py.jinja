@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from conftest import DIMS, NUM_CLASSES
+from conftest import DIMS, NUM_CLASSES, load_config
 from torch import Tensor
 from torch.utils.data import DataLoader
 
@@ -23,7 +23,7 @@ from {{ package_name }}.data.datasets import (
     SyntheticMultimodalDataset,
 )
 from {{ package_name }}.models.system import MultimodalSystem
-from {{ package_name }}.training.loop import TrainConfig, train
+from {{ package_name }}.training.loop import TrainConfig, run_experiment, train
 from {{ package_name }}.utils.hashing import compute_sha256
 from {{ package_name }}.utils.reproducibility import (
     capture_provenance,
@@ -57,6 +57,25 @@ def test_different_seeds_give_different_weights() -> None:
     _, first = run(seed=7)
     _, second = run(seed=8)
     assert any(not torch.equal(first[name], second[name]) for name in first)
+
+
+def test_a_seed_sweep_keeps_the_data(tmp_path: Path) -> None:
+    """Otherwise a sweep would mix the effect of the data with that of the training."""
+
+    def run_with(*overrides: str) -> tuple[list[tuple[str, int]], bytes]:
+        folder = tmp_path / "-".join(overrides)
+        run_experiment(load_config("hardware=cpu_smoke", *overrides), folder)
+        lines = (folder / "predictions_val.jsonl").read_text(encoding="utf-8").splitlines()
+        rows = [json.loads(line) for line in lines]
+        likelihood = np.array([row["log_likelihood"] for row in rows])
+        return [(row["sample_id"], row["y_true"]) for row in rows], likelihood.tobytes()
+
+    first_truth, first_scores = run_with("seed=1")
+    second_truth, second_scores = run_with("seed=2")
+    assert first_truth == second_truth
+    assert first_scores != second_scores
+    other_truth, _ = run_with("seed=1", "data.seed=7")
+    assert other_truth != first_truth
 
 
 def test_separate_processes_agree(tmp_path: Path) -> None:

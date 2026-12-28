@@ -193,8 +193,8 @@ def run_experiment(cfg: RunConfig, run_dir: Path) -> dict[str, Any]:
     provenance = capture_provenance(config, manifest_path, run_dir / "provenance.json")
     dims: dict[str, int] = dict(data.modality_dims)
     registry = Path(cfg.storage.manifest_dir) / "licenses.yaml"
-    train_set = build_dataset(data, "train", cfg.seed, registry)
-    val_set = build_dataset(data, "val", cfg.seed, registry)
+    train_set = build_dataset(data, "train", registry)
+    val_set = build_dataset(data, "val", registry)
     system = TrivialBaseline if cfg.model.kind == "trivial" else MultimodalSystem
     model = system(dims, data.num_classes, **cfg.model.model_dump(exclude={"kind"}))
     resume = Path(cfg.resume) if cfg.resume else None
@@ -248,14 +248,19 @@ def run_experiment(cfg: RunConfig, run_dir: Path) -> dict[str, Any]:
     return summary
 
 
-def build_dataset(data: DataSettings, split: Split, seed: int, licenses: Path) -> Dataset[Sample]:
+def build_dataset(data: DataSettings, split: Split, licenses: Path) -> Dataset[Sample]:
     """Create the dataset that the `data` config group describes."""
     dims = dict(data.modality_dims)
     if data.kind == "synthetic":
         size = data.num_train if split == "train" else data.num_val
-        assert size is not None  # DataSettings checks this
+        assert size is not None and data.seed is not None  # DataSettings checks this
         return SyntheticMultimodalDataset(
-            size, dims, data.num_classes, seed=seed, split=split, missing_prob=data.missing_prob
+            size,
+            dims,
+            data.num_classes,
+            seed=data.seed,
+            split=split,
+            missing_prob=data.missing_prob,
         )
     assert data.manifest is not None and data.root is not None  # DataSettings checks this
     path, root = Path(data.manifest), Path(data.root)

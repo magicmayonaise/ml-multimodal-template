@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pytest
 import torch
+from hydra import compose, initialize_config_dir
 from hypothesis import settings
+from omegaconf import OmegaConf
 
+from {{ package_name }}.contracts import RunConfig
 from {{ package_name }}.data.collators import Batch, collate_multimodal
 from {{ package_name }}.data.datasets import SyntheticMultimodalDataset
 from {{ package_name }}.models.system import MultimodalSystem
@@ -16,10 +20,19 @@ from {{ package_name }}.utils.reproducibility import seed_everything
 
 DIMS = {"image": 32, "text": 16}
 NUM_CLASSES = 4
+CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
 # Shared CI runners are too uneven for per-example deadlines.
 settings.register_profile("project", deadline=None, max_examples=50)
 settings.load_profile("project")
+
+
+def load_config(*overrides: str) -> RunConfig:
+    """Compose and validate a configuration, as scripts/train.py does."""
+    with initialize_config_dir(str(CONFIGS), version_base="1.3"):
+        cfg = compose("train", overrides=list(overrides))
+    raw = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
+    return RunConfig.model_validate(raw)
 
 
 @pytest.fixture(autouse=True)
