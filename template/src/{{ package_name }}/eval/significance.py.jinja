@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: {{ license }}
-"""Paired significance test over independent units such as animals, patients or videos."""
+"""Paired significance test over independent units such as people, documents or videos."""
 
 from __future__ import annotations
 
@@ -93,8 +93,8 @@ def paired_test(
 
     Pass one score per sample, or an [n, k] array of statistics for a metric that is not a
     mean over samples, such as F1 or perplexity. `groups` names the independent unit of each
-    sample. Pass None only if the samples really are independent: with 10 animals and 50
-    frames each, ignoring the animal gives about 30 to 70% false positives instead of 5%.
+    sample. Pass None only if the samples really are independent: with 10 videos and 50
+    frames each, ignoring the video gives about 30 to 70% false positives instead of 5%.
 
     The p-value swaps the two systems within whole groups (a randomization test). The
     interval is an expanded percentile bootstrap over groups. They can disagree near alpha:

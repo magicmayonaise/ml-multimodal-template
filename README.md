@@ -1,6 +1,6 @@
 # ml-multimodal-template
 
-A [Copier](https://copier.readthedocs.io) template for multimodal ML projects that are reproducible from the first commit. It runs on macOS (Apple Silicon), Linux and WSL2 (CPU or NVIDIA), Windows and GitHub Actions.
+A [Copier](https://copier.readthedocs.io) template for ML projects that are reproducible from the first commit. It is not tied to a domain or dataset. It runs on macOS (Apple Silicon), Linux and WSL2 (CPU or NVIDIA), Windows and GitHub Actions.
 
 [![Template CI](https://github.com/magicmayonaise/ml-multimodal-template/actions/workflows/template-ci.yml/badge.svg)](https://github.com/magicmayonaise/ml-multimodal-template/actions/workflows/template-ci.yml)
 
@@ -19,7 +19,7 @@ just ci          # check, test, and train two small models
 
 - A small working multimodal model that handles missing modalities, with a training loop that supports fp16, bf16 and gradient accumulation.
 - PyTorch from exclusive `cpu` and `cuda` extras, so CI never downloads CUDA wheels.
-- A paired significance test that treats the animal, patient or video as the independent unit, not the single frame. It says so when a result rests on few or skewed groups.
+- A paired significance test that treats the person, document or video as the independent unit, not the single row. It says so when a result rests on few or skewed groups.
 - Data contracts: checksummed manifests, a license check, and leakage checks by ID, group and content.
 - A trivial baseline, and one command that trains it and the model and compares them.
 - Bit-exact reproducibility tests on the CPU, exact resume from a checkpoint, and a `provenance.json` for every run.

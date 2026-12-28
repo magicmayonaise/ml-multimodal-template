@@ -13,16 +13,10 @@ Call `export_onnx` from `{{ package_name }}.eval.export`. The graph has a fixed 
 | Target | Next step |
 | --- | --- |
 | Linux boards | Run the ONNX file with ONNX Runtime |
-| Ambiq Apollo | Convert to a quantized TFLite model, then compile it to C with [heliaAOT](https://ambiqai.github.io/helia-aot/) |
-| Other Cortex-M | Convert to a quantized TFLite model, then use LiteRT for Microcontrollers |
+| Microcontrollers | Convert to a quantized TFLite model, then use LiteRT for Microcontrollers |
+| Chips with their own compiler | Follow the vendor's converter, and check which format it reads |
 
-heliaAOT reads TFLite, not ONNX. This template does not include the ONNX to TFLite step or quantization, because both depend on your operators. Check accuracy again after each one.
-
-```bash
-uv tool install helia-aot
-helia-aot platforms list
-helia-aot convert --model.path model.tflite --module.path out --module.name {{ package_name }}
-```
+This template does not include the ONNX to TFLite step or quantization, because both depend on your operators. Check accuracy again after each one.
 
 ## 3. Record a benchmark
 

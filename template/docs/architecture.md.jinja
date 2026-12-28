@@ -35,10 +35,10 @@ Training may use code from `eval`, but `eval` never imports `training`. The stri
 
 ## Independent groups
 
-Every sample has a `group_id`: the animal, patient, session or video it comes from. Samples of one group resemble each other, so the group is the unit for everything statistical:
+Every sample has a `group_id`: the person, document, session or video it comes from. If samples are independent, it repeats the `sample_id`. Samples of one group resemble each other, so the group is the unit for everything statistical:
 
 - **Splits:** a whole group goes to one split. Training on shards stops if a sample ID, a group or identical content is in two splits.
-- **Significance:** `scripts/evaluate.py` swaps and resamples whole groups. With 10 animals, 50 frames each and no real effect, treating frames as independent gives about 30 to 70% false positives. Using the animal gives 5%.
+- **Significance:** `scripts/evaluate.py` swaps and resamples whole groups. With 10 videos, 50 frames each and no real effect, treating frames as independent gives about 30 to 70% false positives. Using the video gives 5%.
 
 The test assumes that the differences between two systems are symmetric. When they are strongly skewed it reports too many false positives, and more groups help only slowly:
 

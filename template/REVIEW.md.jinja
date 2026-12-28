@@ -2,7 +2,7 @@
 
 - [ ] **CI** is green, including the secret scan.
 - [ ] **Determinism:** new random operations use a seeded generator, and `test_reproducibility.py` still passes.
-- [ ] **Data leakage:** `group_id` is the real independent unit, such as the animal or video, and whole groups stay in one split.
+- [ ] **Data leakage:** `group_id` is the real independent unit, such as the person, document or video, and whole groups stay in one split.
 - [ ] **Data changes** come with a new manifest version. Existing shards are never edited.
 - [ ] **Ablations** include the table from `just evaluate`, with the number of groups and every note. Claims about a method, not a checkpoint, use at least 5 seeds.
 - [ ] **New datasets** have an entry in `data/manifests/licenses.yaml` that matches the real license.

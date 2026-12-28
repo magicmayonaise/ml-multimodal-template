@@ -73,7 +73,7 @@ just evaluate --group-col group_id --baseline-preds runs/A/predictions_val.jsonl
 
 This writes a Markdown report and a JSON file to `reports/eval/`.
 
-- `--group-col` names the independent unit. Samples from one animal, patient or video are not independent, and ignoring that makes noise look significant. Use `--independent-samples` only if no two samples share a source.
+- `--group-col` names the independent unit. Samples from one person, document or video are not independent, and ignoring that makes noise look significant. Use `--independent-samples` only if no two samples share a source.
 - The test needs at least 6 groups. The report adds a note below 30 groups, and when the differences are skewed.
 - Add `--lower-is-better <metric>` for a loss.
 
@@ -81,13 +81,29 @@ Compare every model with the trivial baseline first: `experiment=exp_000_trivial
 
 ## Use your own data
 
-1. {% if include_curator %}Run `just curate`, or write{% else %}Write{% endif %} Parquet or WebDataset shards to `data/curated/`, in the layout of `write_parquet_shard` in `src/{{ package_name }}/data/datasets.py`. Every sample needs a `group_id`.
+1. {% if include_curator %}Run `just curate`, or write{% else %}Write{% endif %} Parquet or WebDataset shards to `data/curated/`, in the layout of `write_parquet_shard` in `src/{{ package_name }}/data/datasets.py`. Every sample needs a `group_id`: the person, document, session or video it comes from. If your samples are independent, repeat the `sample_id`.
 2. Commit a manifest to `data/manifests/`. It lists every shard with its SHA-256. Record the license in `data/manifests/licenses.yaml`.
 3. Set `modality_dims` and `num_classes` in `configs/data/multimodal_v1.yaml`.
 4. Train with `data=multimodal_v1`. The run stops if a shard is missing or changed, if a group is in two splits, or if the license does not allow training.
 {% if include_hf_sync %}
 To share shards through the Hugging Face Hub, see `scripts/sync_hf.py`. Uploads are private unless you change `configs/storage/hf_hub.yaml`.
 {% endif %}
+## Adapt it to your project
+
+The example task is classification with any number of inputs per sample. To change the inputs, edit `modality_dims` in the data config. One input is enough.
+
+For another task, such as regression, text generation or reinforcement learning, replace the example and keep the rest:
+
+| Keep | Replace |
+| --- | --- |
+| Setup, checks, CI and `justfile` | `data/datasets.py`, `data/collators.py`, `data/transforms.py` |
+| `eval/significance.py` and `scripts/evaluate.py` | `models/` |
+| `utils/`: seeding, provenance, checkpoints | `training/losses.py`, and `train`, `predict` and `run_experiment` in `training/loop.py` |
+| `data/manifests.py`, license and leakage checks | `DataSettings`, `ModelSettings` and `MultimodalBatchSpec` in `contracts.py` |
+| `tests/test_significance.py`, `tests/test_architecture.py` | The other tests that build the example model |
+
+`scripts/evaluate.py` works for any task, as long as each run writes one record per sample with `sample_id`, `group_id` and one number per metric.
+
 ## Update from the template
 
 ```bash
