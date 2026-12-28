@@ -151,7 +151,7 @@ def run(cfg: Record) -> Record:
     manifest: Record = {
         "schema_version": 2,
         "name": cfg["name"],
-        "version": cfg["version"],
+        "version": str(cfg["version"]),
         "created_at": datetime.now(UTC).isoformat(),
         "modality_dims": cfg["modality_dims"],
         "shards": shards,

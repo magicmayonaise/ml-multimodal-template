@@ -21,6 +21,8 @@ just ci          # check, test, and train two small models
 - PyTorch from exclusive `cpu` and `cuda` extras, so CI never downloads CUDA wheels.
 - A paired significance test that treats the person, document or video as the independent unit, not the single row. It says so when a result rests on few or skewed groups.
 - Data contracts: checksummed manifests, a license check, and leakage checks by ID, group and content.
+- A [workflow guide](template/docs/workflow.md.jinja) with step-by-step scenarios: a first dataset, a fair comparison, a leaked key, a red CI.
+- A held-out test split that is scored once, and comparisons over several training seeds.
 - A trivial baseline, and one command that trains it and the model and compares them.
 - Bit-exact reproducibility tests on the CPU, exact resume from a checkpoint, and a `provenance.json` for every run.
 - Configuration that is validated before a run starts, so a misspelled option is an error.
@@ -42,6 +44,8 @@ The curation pipeline is a working stub on synthetic records. It shows the data 
 ## Update a project
 
 > **From a version without `group_id`:** shards and manifests now use schema version 2. Add a `group_id` column to your shards, set `schema_version` to 2 and add `data/manifests/licenses.yaml`. In your own configs, replace `deterministic: true` with `determinism: strict`.
+
+> **If you have your own synthetic data config:** add `seed: 42` to it. The data no longer follows the training seed.
 
 > Switching an option off deletes its files, including your edits to them.
 

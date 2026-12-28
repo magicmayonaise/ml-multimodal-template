@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: {{ license }}
+"""Scoring a finished run on another split, such as the held-out test data."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from conftest import DIMS, NUM_CLASSES, load_config
+
+from {{ package_name }}.contracts import SPLITS, DatasetManifest, ShardEntry
+from {{ package_name }}.data.datasets import (
+    SyntheticMultimodalDataset,
+    write_parquet_shard,
+)
+from {{ package_name }}.training.loop import run_experiment, score_run
+from {{ package_name }}.utils.hashing import compute_sha256
+
+pytestmark = pytest.mark.unit
+PREDICT = Path(__file__).resolve().parents[1] / "scripts" / "predict.py"
+
+
+def finish_run(run_dir: Path, *overrides: str) -> Path:
+    run_experiment(load_config("hardware=cpu_smoke", *overrides), run_dir)
+    return run_dir
+
+
+def use_shards(root: Path) -> list[str]:
+    """Write one shard per split, and return the overrides that train on them."""
+    shards = []
+    for split in SPLITS:
+        data = SyntheticMultimodalDataset(16, DIMS, NUM_CLASSES, seed=0, split=split)
+        path = root / f"{split}.parquet"
+        write_parquet_shard([data[i] for i in range(16)], path, list(DIMS))
+        shards.append(
+            ShardEntry(
+                path=path.name,
+                split=split,
+                format="parquet",
+                num_samples=16,
+                sha256=compute_sha256(path),
+            )
+        )
+    manifest = DatasetManifest(
+        name="tiny", version="1", created_at=datetime.now(UTC), modality_dims=DIMS, shards=shards
+    )
+    manifest.save(root / "tiny.json")
+    (root / "licenses.yaml").write_text(
+        "tiny: {spdx_license: MIT, training_allowed: true, source: test, clause: test}\n"
+    )
+    return [
+        "data=multimodal_v1",
+        f"data.manifest={(root / 'tiny.json').as_posix()}",
+        f"data.root={root.as_posix()}",
+        f"storage.manifest_dir={root.as_posix()}",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["multimodal", "trivial"])
+def test_scoring_repeats_the_validation_result(tmp_path: Path, kind: str) -> None:
+    run_dir = finish_run(tmp_path / "run", f"model.kind={kind}")
+    expected = (run_dir / "predictions_val.jsonl").read_bytes()
+    assert score_run(run_dir, "val", overwrite=True).read_bytes() == expected
+
+
+def test_the_test_split_is_scored_once(tmp_path: Path) -> None:
+    run_dir = finish_run(tmp_path / "run", *use_shards(tmp_path))
+    path = score_run(run_dir, "test")
+    assert path == run_dir / "predictions_test.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 16
+    assert all(row["sample_id"].startswith("test-") for row in rows)
+    with pytest.raises(FileExistsError, match="overwrite"):
+        score_run(run_dir, "test")
+    score_run(run_dir, "test", overwrite=True)
+
+
+def test_changed_data_is_refused(tmp_path: Path) -> None:
+    run_dir = finish_run(tmp_path / "run", *use_shards(tmp_path))
+    manifest = tmp_path / "tiny.json"
+    text = manifest.read_text(encoding="utf-8")
+    manifest.write_text(text.replace('"version": "1"', '"version": "2"'), encoding="utf-8")
+    with pytest.raises(ValueError, match="changed since"):
+        score_run(run_dir, "test")
+    assert not (run_dir / "predictions_test.jsonl").exists()
+
+
+def test_predict_script(tmp_path: Path) -> None:
+    run_dir = finish_run(tmp_path / "run")
+    command = [sys.executable, str(PREDICT), "--run", str(run_dir), "--split", "test"]
+    done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0, done.stderr
+    assert "64 samples" in done.stdout
+    assert (run_dir / "predictions_test.jsonl").is_file()

@@ -1,0 +1,37 @@
+# Daily card
+
+One page for the everyday loop. [workflow.md](workflow.md) explains each step and helps when something goes wrong.
+
+**Where was I?**
+
+```bash
+git status --short --branch        # branch, and files not committed yet
+git log --oneline -5               # the last things that were done
+ls -td runs/*/*/ | head -3         # the newest run folders
+gh pr status                       # open pull requests and their checks
+```
+
+**One question, one branch, one pull request**
+
+| Step | Type | Continue when |
+| --- | --- | --- |
+| 1 Branch | `git switch main`, `git pull`, `git switch -c 12-short-name` | You are on the new branch |
+| 2 Frame | Fill in `specs/` | A result that would prove you wrong is written down |
+| 3 Test first | `just test tests/test_my_change.py` | It failed, and now it passes |
+| 4 Check | `just fix`, `just ci` | The last line names `runs/smoke/report.md` |
+| 5 Commit, then train | `git add -A`, `git commit`, then `scripts/train.py` for **both** sides | `provenance.json` says `"dirty": false` |
+| 6 Evaluate | `just evaluate --group-col group_id ...` | You read the **sign** of Observed Δ and every note |
+| 7 Record | Write the Interpretation in `reports/eval/`, with each run's commit | A stranger could repeat it |
+| 8 Review and merge | `REVIEW.md`, then `git push -u origin HEAD`, `gh pr create`, `gh pr checks --watch`, `gh pr merge --merge --delete-branch` | Every check passed |
+
+**Three rules that save a result**
+
+1. Commit **before** you train, and commit each report before the next run.
+2. `yes` means different, not better.
+3. Never squash a branch that holds results.
+
+**In a new terminal**, before any command that starts with `uv run python`:
+
+```bash
+export UV_NO_SYNC=1 PYTHONHASHSEED=0 CUBLAS_WORKSPACE_CONFIG=:4096:8
+```

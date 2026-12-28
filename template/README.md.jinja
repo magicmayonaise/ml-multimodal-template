@@ -21,6 +21,8 @@ Do not run a bare `uv sync`: PyTorch comes from the `cpu` or `cuda` extra, so a 
 
 ## Everyday commands
 
+New here, or something went wrong? [docs/workflow.md](docs/workflow.md) shows what to do, step by step. [docs/daily-card.md](docs/daily-card.md) is the one-page version.
+
 | Command | What it does |
 | --- | --- |
 | `just ci` | Run everything that CI runs |
@@ -29,7 +31,8 @@ Do not run a bare `uv sync`: PyTorch comes from the `cpu` or `cuda` extra, so a 
 | `just test` | Run the CPU tests |
 | `just test-gpu` | Run every test, including GPU tests |
 | `just smoke` | Train the trivial baseline and the model for two steps, then compare them |
-| `just evaluate ...` | Compare two prediction files |
+| `just predict ...` | Score a finished run on another split, such as `test` |
+| `just evaluate ...` | Compare two runs, or two methods over several seeds |
 {%- if include_curator %}
 | `just curate` | Build shards and a manifest in `curation/` |
 | `just test-curation` | Test the curation pipeline |
@@ -79,12 +82,20 @@ This writes a Markdown report and a JSON file to `reports/eval/`.
 
 Compare every model with the trivial baseline first: `experiment=exp_000_trivial`.
 
+To claim that a method is better, compare at least 5 seeds. Pass one file per seed on each side, and the report adds a table on how much the difference varies between seeds. Score the held-out test data once, at the very end:
+
+```bash
+just predict --run runs/<date>/<time> --split test
+```
+
+[docs/workflow.md](docs/workflow.md) shows both from start to finish.
+
 ## Use your own data
 
 1. {% if include_curator %}Run `just curate`, or write{% else %}Write{% endif %} Parquet or WebDataset shards to `data/curated/`, in the layout of `write_parquet_shard` in `src/{{ package_name }}/data/datasets.py`. Every sample needs a `group_id`: the person, document, session or video it comes from. If your samples are independent, repeat the `sample_id`.
 2. Commit a manifest to `data/manifests/`. It lists every shard with its SHA-256. Record the license in `data/manifests/licenses.yaml`.
-3. Set `modality_dims` and `num_classes` in `configs/data/multimodal_v1.yaml`.
-4. Train with `data=multimodal_v1`. The run stops if a shard is missing or changed, if a group is in two splits, or if the license does not allow training.
+3. Copy `configs/data/multimodal_v1.yaml` to a file with the name of your dataset, and set the manifest, `modality_dims` and `num_classes`. Do not reuse `multimodal_v1`: its license entry already allows training.
+4. Train with `data=<your-dataset>`. The run stops if a shard is missing or changed, if a group is in two splits, or if the license does not allow training.
 {% if include_hf_sync %}
 To share shards through the Hugging Face Hub, see `scripts/sync_hf.py`. Uploads are private unless you change `configs/storage/hf_hub.yaml`.
 {% endif %}

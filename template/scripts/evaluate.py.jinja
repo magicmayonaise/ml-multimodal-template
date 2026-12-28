@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: {{ license }}
-"""Compare two prediction files with a paired significance test.
+"""Compare two systems with a paired significance test.
 
 Both files hold one record per sample (JSONL or Parquet): `sample_id`, `group_id` and one
 numeric column per metric, for any kind of task. If `y_true` and `y_pred` are class numbers,
@@ -7,11 +7,15 @@ macro-F1 is added. Training writes such a file for every run.
 
 python scripts/evaluate.py --group-col group_id \
     --baseline-preds runs/A/predictions_val.jsonl --candidate-preds runs/B/predictions_val.jsonl
+
+To compare methods and not only two checkpoints, pass the files of several seeds on each side.
+They are paired by the seed in the provenance.json next to each file.
 """
 
 import argparse
 import io
 import json
+import os
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -19,23 +23,38 @@ from numbers import Real
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import numpy.typing as npt
 import pyarrow.parquet as pq
 
 from {{ package_name }}.eval.significance import (
+    FEW_SEEDS,
+    FloatArray,
+    Metric,
     PairedTestResult,
+    SeedSummary,
     align_records,
     classification_statistics,
     holm_adjust,
     macro_f1_metric,
+    mean_metric,
     paired_test,
+    seed_summary,
 )
 
 NOT_METRICS = {"sample_id", "group_id", "y_true", "y_pred"}
 SEED_NOTE = (
     "This test compares two trained checkpoints on this data. It does not measure how much "
     "results vary between training seeds. To claim that a method is better, compare at least "
-    "5 paired seeds"
+    f"{FEW_SEEDS} paired seeds"
 )
+SEEDS_NOTE = (
+    "The metrics table describes new data, and the seed table describes new training runs. Claim "
+    "that a method is better only if the adjusted p-value is below alpha and the seed interval "
+    "excludes 0"
+)
+
+Records = list[dict[str, Any]]
 
 
 def load_records(path: Path) -> list[dict[str, Any]]:
@@ -65,60 +84,126 @@ def has_class_labels(records: Sequence[dict[str, Any]]) -> bool:
     return all(type(value) is int and value >= 0 for value in values)
 
 
-def compare(
-    baseline: Sequence[dict[str, Any]],
-    candidate: Sequence[dict[str, Any]],
-    args: argparse.Namespace,
-) -> list[PairedTestResult]:
-    """Test every metric that both files contain."""
-    metrics = metric_columns(baseline, args.group_col)
-    if set(metrics) != set(metric_columns(candidate, args.group_col)):
+def files_by_seed(paths: Sequence[Path], side: str) -> dict[int, Path]:
+    """Read the seed of every run. The runs of one side may differ only in their seed."""
+    files: dict[int, Path] = {}
+    settings: list[dict[str, Any]] = []
+    for path in paths:
+        provenance = path.parent / "provenance.json"
+        if not provenance.is_file():
+            raise ValueError(f"cannot pair {path} by seed: {provenance} is missing")
+        config = json.loads(provenance.read_text(encoding="utf-8"))["config"]
+        seed = config["seed"]
+        if seed in files:
+            raise ValueError(f"the {side} has seed {seed} twice: {files[seed]} and {path}")
+        files[seed] = path
+        ignored = ("seed", "resume", "tracking")
+        settings.append({key: value for key, value in config.items() if key not in ignored})
+        first, last = settings[0], settings[-1]
+        changed = sorted(key for key in first | last if first.get(key) != last.get(key))
+        if changed:
+            raise ValueError(f"the {side} runs differ in more than their seed: {changed}")
+    return files
+
+
+def load_pairs(args: argparse.Namespace) -> tuple[list[int], list[tuple[Records, Records]]]:
+    """Load the files as (baseline, candidate) pairs. One pair needs no seed."""
+    if len(args.baseline_preds) == len(args.candidate_preds) == 1:
+        return [], [(load_records(args.baseline_preds[0]), load_records(args.candidate_preds[0]))]
+    first = files_by_seed(args.baseline_preds, "baseline")
+    second = files_by_seed(args.candidate_preds, "candidate")
+    if first.keys() != second.keys():
         raise ValueError(
-            "both files need the same numeric columns: "
-            f"baseline has {metrics}, candidate has {metric_columns(candidate, args.group_col)}"
+            f"both sides need the same seeds, but they have different seeds: "
+            f"baseline {sorted(first)}, candidate {sorted(second)}"
         )
+    seeds = sorted(first)
+    return seeds, [(load_records(first[seed]), load_records(second[seed])) for seed in seeds]
+
+
+def mean_over_seeds(metric: Metric, num_seeds: int) -> Metric:
+    """Extend a metric to samples that hold the statistics of every seed, one after another."""
+
+    def extended(sums: FloatArray) -> FloatArray:
+        return metric(sums.reshape(*sums.shape[:-1], num_seeds, -1)).mean(axis=-1)
+
+    return extended
+
+
+def compare(
+    runs: Sequence[tuple[Records, Records]], seeds: Sequence[int], args: argparse.Namespace
+) -> tuple[list[PairedTestResult], list[SeedSummary]]:
+    """Test every metric that all files contain, averaged over the runs."""
+    files = [records for run in runs for records in run]
+    metrics = metric_columns(files[0], args.group_col)
+    for records in files[1:]:
+        if set(metrics) != set(metric_columns(records, args.group_col)):
+            raise ValueError(
+                "all files need the same numeric columns: "
+                f"one has {metrics}, another has {metric_columns(records, args.group_col)}"
+            )
     unknown = sorted(set(args.lower_is_better) - set(metrics))
     if unknown:
         raise ValueError(f"--lower-is-better names no metric: {unknown}")
-    # Both systems must have been scored against the same truth, whatever its type.
+    # Every run must have been scored against the same truth, whatever its type.
     same = [args.group_col] if args.group_col else []
-    same += ["y_true"] if any("y_true" in record for record in [*baseline, *candidate]) else []
-    pairs = align_records(baseline, candidate, same=same)
+    same += ["y_true"] if any("y_true" in record for file in files for record in file) else []
+    # In one order for all files, so that row i is the same sample everywhere.
+    aligned = [[b for _, b in align_records(files[0], records, same=same)] for records in files]
+    first = aligned[0]
     options: dict[str, Any] = {
-        "groups": [a[args.group_col] for a, _ in pairs] if args.group_col else None,
+        "groups": [record[args.group_col] for record in first] if args.group_col else None,
         "alternative": args.alternative,
         "n_resamples": args.n_resamples,
         "alpha": args.alpha,
         "seed": args.seed,
     }
-    results = [
-        paired_test(
-            [a[name] for a, _ in pairs],
-            [b[name] for _, b in pairs],
-            metric_name=name,
-            higher_is_better=name not in args.lower_is_better,
-            **options,
-        )
-        for name in metrics
-    ]
-    if has_class_labels([*baseline, *candidate]):
-        truth = [int(a["y_true"]) for a, _ in pairs]
-        guesses = [[int(record["y_pred"]) for record in side] for side in zip(*pairs, strict=True)]
-        classes = 1 + max(*truth, *guesses[0], *guesses[1])
-        first, second = (classification_statistics(truth, g, classes) for g in guesses)
-        results.append(
-            paired_test(first, second, metric=macro_f1_metric, metric_name="macro_f1", **options)
-        )
+    count = len(runs)
+    results: list[PairedTestResult] = []
+    by_seed: list[SeedSummary] = []
+
+    def test(
+        name: str, before: Sequence[npt.ArrayLike], after: Sequence[npt.ArrayLike], metric: Metric
+    ) -> None:
+        """`before` and `after` hold one array per seed."""
+        better = {"metric_name": name, "higher_is_better": name not in args.lower_is_better}
+        if metric is mean_metric:
+            combined = [np.mean(side, axis=0) for side in (before, after)]
+            scores = [[float(np.mean(x)) for x in side] for side in (before, after)]
+            results.append(paired_test(*combined, **better, **options))
+        else:
+            combined = [np.concatenate(side, axis=1) for side in (before, after)]
+            scores = [[float(metric(np.sum(x, axis=0))) for x in side] for side in (before, after)]
+            averaged = mean_over_seeds(metric, count)
+            results.append(paired_test(*combined, metric=averaged, **better, **options))
+        if count > 1:
+            by_seed.append(seed_summary(*scores, seeds=seeds, alpha=args.alpha, **better))
+
+    for name in metrics:
+        scores = [[record[name] for record in file] for file in aligned]
+        test(name, scores[::2], scores[1::2], mean_metric)
+    if has_class_labels([record for file in aligned for record in file]):
+        truth = [int(record["y_true"]) for record in first]
+        guesses = [[int(record["y_pred"]) for record in file] for file in aligned]
+        classes = 1 + max(max(truth), *map(max, guesses))
+        counts = [classification_statistics(truth, guess, classes) for guess in guesses]
+        test("macro_f1", counts[::2], counts[1::2], macro_f1_metric)
     if not results:
         raise ValueError("the files contain no metrics")
-    return results
+    return results, by_seed
+
+
+def label(paths: Sequence[Path]) -> str:
+    """Name one file, or the folder that several runs share."""
+    return Path(os.path.commonpath(paths)).as_posix()
 
 
 def render_report(
     results: Sequence[PairedTestResult],
     adjusted: Sequence[float],
-    baseline: Path,
-    candidate: Path,
+    by_seed: Sequence[SeedSummary],
+    baseline: str,
+    candidate: str,
     created_at: str,
 ) -> str:
     """Format the results as a Markdown report. The interpretation is left to the author."""
@@ -128,12 +213,13 @@ def render_report(
         "# Paired comparison",
         "",
         "- Status: draft",
-        f"- Baseline: `{baseline.as_posix()}`",
-        f"- Candidate: `{candidate.as_posix()}`",
+        f"- Baseline: `{baseline}`",
+        f"- Candidate: `{candidate}`",
         f"- Samples: {first.n_samples}, in {first.n_groups} independent groups",
         f"- Test: {first.alternative}, alpha {first.alpha:g}, "
         f"{first.n_resamples} resamples, seed {first.seed}",
         f"- Created: {created_at}",
+        *([f"- Seeds: {', '.join(map(str, by_seed[0].seeds))}"] if by_seed else []),
         "",
         "## Metrics",
         "",
@@ -149,6 +235,19 @@ def render_report(
             f"| {r.observed_delta:+.4f} | [{r.ci_low:+.4f}, {r.ci_high:+.4f}] "
             f"| {r.p_value:.4g} | {p:.4g} | {verdict} |"
         )
+    if by_seed:
+        lines += [
+            "",
+            "## Variation between seeds",
+            "",
+            f"| Metric | Mean Δ | SD of Δ | {level} CI | Seeds where the candidate is better |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+        lines += [
+            f"| {s.metric_name} | {s.mean_delta:+.4f} | {s.std_delta:.4f} "
+            f"| [{s.ci_low:+.4f}, {s.ci_high:+.4f}] | {s.n_better} of {len(s.seeds)} |"
+            for s in by_seed
+        ]
     metrics_with: dict[str, list[str]] = {}
     for r in results:
         for caution in r.cautions:
@@ -161,7 +260,12 @@ def render_report(
         notes.append(f"adjusted p-values are corrected for {len(results)} metrics (Holm)")
     if first.n_groups == first.n_samples:
         notes.append("every sample was treated as independent")
-    notes.append(SEED_NOTE)
+    if by_seed:
+        notes.append(SEEDS_NOTE)
+        if (count := len(by_seed[0].seeds)) < FEW_SEEDS:
+            notes.append(f"only {count} seeds: use at least {FEW_SEEDS} to compare methods")
+    else:
+        notes.append(SEED_NOTE)
     lines += ["", *(f"- **Note:** {note}." for note in notes)]
     lines += ["", "## Interpretation", "", "_To be written._"]
     lines += ["", "## Next steps", "", "_To be written._"]
@@ -169,9 +273,10 @@ def render_report(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Paired significance test on two files.")
-    parser.add_argument("--baseline-preds", type=Path, required=True)
-    parser.add_argument("--candidate-preds", type=Path, required=True)
+    parser = argparse.ArgumentParser(description="Paired significance test on two systems.")
+    several = {"type": Path, "nargs": "+", "required": True, "metavar": "FILE"}
+    parser.add_argument("--baseline-preds", **several, help="one file, or one per seed")
+    parser.add_argument("--candidate-preds", **several, help="one file, or one per seed")
     unit = parser.add_mutually_exclusive_group(required=True)
     unit.add_argument("--group-col", help="column with the independent unit, such as group_id")
     unit.add_argument(
@@ -194,22 +299,23 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8")
     args = parse_args()
     now = datetime.now(UTC)
-    results = compare(load_records(args.baseline_preds), load_records(args.candidate_preds), args)
+    seeds, runs = load_pairs(args)
+    results, by_seed = compare(runs, seeds, args)
     adjusted = holm_adjust([result.p_value for result in results])
 
     out = args.out_report or Path("reports/eval") / f"paired_{now:%Y%m%d-%H%M%S}.md"
-    report = render_report(
-        results, adjusted, args.baseline_preds, args.candidate_preds, now.isoformat()
-    )
+    baseline, candidate = label(args.baseline_preds), label(args.candidate_preds)
+    report = render_report(results, adjusted, by_seed, baseline, candidate, now.isoformat())
     summary = {
         "created_at": now.isoformat(),
-        "baseline": args.baseline_preds.as_posix(),
-        "candidate": args.candidate_preds.as_posix(),
+        "baseline": baseline,
+        "candidate": candidate,
         "group_col": args.group_col,
         "results": [
             {**result.model_dump(mode="json"), "p_adjusted": p, "is_significant": p < args.alpha}
             for result, p in zip(results, adjusted, strict=True)
         ],
+        "seed_results": [result.model_dump(mode="json") for result in by_seed],
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report, encoding="utf-8", newline="\n")

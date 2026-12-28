@@ -45,6 +45,11 @@ def save_checkpoint(
     temporary.replace(path)  # atomic: an interrupted save keeps the previous checkpoint
 
 
+def load_weights(path: Path, model: Stateful) -> None:
+    """Load the `model.pt` of a finished run in place."""
+    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))  # noqa: TID251
+
+
 def load_checkpoint(
     path: Path, parts: Mapping[str, Stateful], generators: Mapping[str, torch.Generator]
 ) -> dict[str, Any]:

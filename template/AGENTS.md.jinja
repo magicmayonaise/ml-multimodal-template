@@ -42,9 +42,12 @@ Run `just test-gpu` as well if you change the training loop and a GPU is availab
 - **Determinism:** seed through `seed_everything`, and pass a `torch.Generator` to any new random operation.
 - **Missing modalities:** every encoder takes a mask and returns zeros where it is False. Test new encoders with a modality fully masked.
 - **Ablations:** compare with `experiment=exp_000_trivial` first. Report the result of `just evaluate --group-col group_id` with all of its notes, not only two averages.
+- **Test split:** do not run `just predict --split test` or pass `--overwrite` unless you were asked to. Choose between models on `val`.
 - **Secrets:** keep them in `.env`, which git ignores.
 
 ## Documents
+
+`docs/workflow.md` describes what to do in common situations.
 
 1. `specs/` holds intent, specification and plan before the work starts.
 2. `handoff/` holds short notes between sessions. Delete them when they are done.
