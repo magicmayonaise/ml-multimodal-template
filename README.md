@@ -41,6 +41,62 @@ just ci          # check, test, and train two small models
 
 The curation pipeline is a working stub on synthetic records. It shows the data contract from curation to training; you add the NeMo Curator stages.
 
+## Folder structure
+
+A generated project has these folders. Only the main files are shown. Folders marked with an option exist only when that option is on.
+
+```text
+my-project/
+├── .github/
+│   └── workflows/         # CI
+├── configs/               # Hydra configuration
+│   ├── data/              # Datasets: synthetic or curated shards
+│   ├── experiment/        # One file per experiment
+│   ├── hardware/          # Profiles: CPU, Apple Silicon, 8 GB GPU, cloud GPU
+│   ├── model/             # Model settings
+│   ├── storage/           # Where data lives: local or Hugging Face Hub
+│   └── train.yaml         # Entry point for training
+├── curation/              # Separate uv project (include_curator)
+│   ├── configs/
+│   ├── docker/
+│   ├── pipelines/
+│   └── tests/
+├── data/
+│   ├── curated/           # Shards for training, ignored by git
+│   ├── manifests/         # Checksums and licenses, committed
+│   └── raw/               # Source files, ignored by git
+├── deploy/                # Edge devices (include_edge_deploy)
+│   ├── benchmarks/        # One file per device and model
+│   └── firmware/          # Notes on moving a model to a device
+├── docs/                  # Guides, architecture and model card
+│   ├── adr/               # Decision records
+│   ├── daily-card.md      # One-page version of the workflow guide
+│   └── workflow.md        # What to do when, step by step
+├── handoff/               # Short notes between work sessions
+├── notebooks/
+├── reports/
+│   ├── curation/          # Drop reports (include_curator)
+│   └── eval/              # Model comparisons
+├── runs/                  # One folder per run, ignored by git
+├── scripts/               # Command-line entry points: train, predict, evaluate, sync
+├── specs/                 # Intent, specification and plan
+├── src/
+│   └── <package_name>/    # All reusable code
+│       ├── data/          # Datasets, manifests, transforms and collators
+│       ├── eval/          # Metrics, significance test and export
+│       ├── models/
+│       │   ├── encoders/  # One encoder per modality
+│       │   ├── fusion/    # Combines the modalities
+│       │   └── heads/     # Task outputs
+│       ├── training/      # Loop, losses and callbacks
+│       ├── utils/         # Checkpoints, hashing and seeding
+│       └── contracts.py   # Schemas for configs and data
+├── tests/
+├── AGENTS.md              # Rules for coding agents
+├── justfile               # Everyday commands
+└── pyproject.toml         # Dependencies and tool settings
+```
+
 ## Update a project
 
 > **From a version without `group_id`:** shards and manifests now use schema version 2. Add a `group_id` column to your shards, set `schema_version` to 2 and add `data/manifests/licenses.yaml`. In your own configs, replace `deterministic: true` with `determinism: strict`.
@@ -56,6 +112,16 @@ uvx copier update
 ```
 
 ## Work on the template
+
+```text
+ml-multimodal-template/
+├── .github/
+│   └── workflows/     # CI for the template
+├── template/          # Source of every generated project
+├── tests/             # Renders projects and checks that they work
+├── copier.yml         # Questions, defaults and optional folders
+└── pyproject.toml     # Development tools
+```
 
 ```bash
 uv sync
