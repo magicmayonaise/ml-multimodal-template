@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: {{ license }}
+"""Score a finished run on one split, such as the held-out test data.
+
+python scripts/predict.py --run runs/<date>/<time> --split test
+
+The configuration comes from the run's provenance.json. Look at the test split once, after
+every choice is made. A second look has to be asked for with --overwrite.
+"""
+
+import argparse
+from pathlib import Path
+
+from {{ package_name }}.contracts import SPLITS
+from {{ package_name }}.training.loop import score_run
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Score a finished run on one split.")
+    parser.add_argument("--run", type=Path, required=True, help="folder of the run")
+    parser.add_argument("--split", choices=SPLITS, required=True)
+    parser.add_argument("--device", choices=["cpu", "mps", "cuda"], help="default: as in training")
+    parser.add_argument("--overwrite", action="store_true", help="replace existing predictions")
+    args = parser.parse_args()
+    path = score_run(args.run, args.split, device=args.device, overwrite=args.overwrite)
+    with path.open(encoding="utf-8") as file:
+        print(f"Wrote {sum(1 for _ in file)} samples to {path}")
+
+
+if __name__ == "__main__":
+    main()

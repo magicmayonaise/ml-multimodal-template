@@ -63,6 +63,10 @@ smoke: _env
 # Everything that CI checks
 ci: check test smoke
 
+# Score a finished run on one split, such as the held-out test data
+predict *ARGS: _env
+    uv run python scripts/predict.py {% raw %}{{ ARGS }}{% endraw %}
+
 # Compare two prediction files with a paired significance test
 evaluate *ARGS: _env
     uv run python scripts/evaluate.py {% raw %}{{ ARGS }}{% endraw %}

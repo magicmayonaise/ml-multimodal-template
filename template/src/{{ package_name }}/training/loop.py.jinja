@@ -36,8 +36,10 @@ from {{ package_name }}.training.callbacks import Callback, build_callbacks
 from {{ package_name }}.training.losses import multimodal_loss
 from {{ package_name }}.utils.checkpoint import (
     load_checkpoint,
+    load_weights,
     save_checkpoint,
 )
+from {{ package_name }}.utils.hashing import compute_sha256
 from {{ package_name }}.utils.reproducibility import (
     capture_provenance,
     seed_everything,
@@ -195,8 +197,7 @@ def run_experiment(cfg: RunConfig, run_dir: Path) -> dict[str, Any]:
     registry = Path(cfg.storage.manifest_dir) / "licenses.yaml"
     train_set = build_dataset(data, "train", registry)
     val_set = build_dataset(data, "val", registry)
-    system = TrivialBaseline if cfg.model.kind == "trivial" else MultimodalSystem
-    model = system(dims, data.num_classes, **cfg.model.model_dump(exclude={"kind"}))
+    model = build_model(cfg)
     resume = Path(cfg.resume) if cfg.resume else None
     callbacks = build_callbacks(cfg.tracking, run_dir, config)
 
@@ -229,8 +230,7 @@ def run_experiment(cfg: RunConfig, run_dir: Path) -> dict[str, Any]:
         val_set, dims, batch_size=hardware.batch_size, seed=cfg.seed, shuffle=False
     )
     records = predict(model, val_loader, device)
-    with (run_dir / "predictions_val.jsonl").open("w", encoding="utf-8", newline="\n") as file:
-        file.writelines(json.dumps(record) + "\n" for record in records)
+    write_predictions(records, run_dir / "predictions_val.jsonl")
     torch.save(model.state_dict(), run_dir / "model.pt")
 
     summary: dict[str, Any] = {
@@ -246,6 +246,49 @@ def run_experiment(cfg: RunConfig, run_dir: Path) -> dict[str, Any]:
     for callback in callbacks:
         callback.on_end(summary)
     return summary
+
+
+def score_run(
+    run_dir: Path, split: Split, *, device: str | None = None, overwrite: bool = False
+) -> Path:
+    """Score the weights of a finished run on one split. Return the prediction file."""
+    out = run_dir / f"predictions_{split}.jsonl"
+    if out.exists() and not overwrite:
+        raise FileExistsError(
+            f"{out} exists. Choosing between models by their test score makes that score too "
+            "optimistic. Pass --overwrite only to repeat the same evaluation"
+        )
+    provenance = json.loads((run_dir / "provenance.json").read_text(encoding="utf-8"))
+    cfg = RunConfig.model_validate(provenance["config"])
+    data = cfg.data
+    if data.manifest and compute_sha256(Path(data.manifest)) != provenance["manifest"]["sha256"]:
+        raise ValueError(f"{data.manifest} changed since {run_dir} was trained")
+    target = resolve_device(device or cfg.hardware.device)
+    seed_everything(cfg.seed, cfg.determinism)
+    model = build_model(cfg)
+    load_weights(run_dir / "model.pt", model)
+    loader = build_loader(
+        build_dataset(data, split, Path(cfg.storage.manifest_dir) / "licenses.yaml"),
+        data.modality_dims,
+        batch_size=cfg.hardware.batch_size,
+        seed=cfg.seed,
+        shuffle=False,
+    )
+    write_predictions(predict(model, loader, target), out)
+    return out
+
+
+def write_predictions(records: Iterable[dict[str, Any]], path: Path) -> None:
+    """Write one JSON record per line."""
+    with path.open("w", encoding="utf-8", newline="\n") as file:
+        file.writelines(json.dumps(record) + "\n" for record in records)
+
+
+def build_model(cfg: RunConfig) -> MultimodalSystem:
+    """Create the untrained model that the `model` and `data` config groups describe."""
+    system = TrivialBaseline if cfg.model.kind == "trivial" else MultimodalSystem
+    settings = cfg.model.model_dump(exclude={"kind"})
+    return system(cfg.data.modality_dims, cfg.data.num_classes, **settings)
 
 
 def build_dataset(data: DataSettings, split: Split, licenses: Path) -> Dataset[Sample]:
