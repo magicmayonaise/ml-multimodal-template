@@ -335,7 +335,7 @@ def test_minimal_project_works(tmp_path: Path) -> None:
     # Two methods over several seeds, on data that no choice was based on.
     for name, choice in (("a", "exp_000_trivial"), ("b", "exp_001_baseline")):
         sweep = ("-m", "seed=1,2,3,4,5", f"hydra.sweep.dir=runs/sweeps/{name}")
-        train(project, "hardware=cpu_smoke", f"experiment={choice}", *sweep)
+        train(project, *sweep, "hardware=cpu_smoke", f"experiment={choice}")
         for folder in sorted((project / "runs" / "sweeps" / name).glob("*/")):
             run_dir = folder.relative_to(project).as_posix()
             run(project, "just", "predict", "--run", run_dir, "--split", "test")
