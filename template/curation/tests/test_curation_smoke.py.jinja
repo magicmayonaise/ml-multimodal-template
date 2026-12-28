@@ -52,3 +52,10 @@ def test_misspelled_options_and_unwritten_engines_fail(overrides: list[str]) -> 
         load_config(["shard_sise=1"])
     with pytest.raises(NotImplementedError, match="ray"):
         run(load_config([*overrides, "engine=ray"]))
+
+
+def test_a_version_from_the_command_line_stays_text(overrides: list[str]) -> None:
+    """`version=2` arrives as a number, and training refuses a manifest with one."""
+    manifest = run(load_config([*overrides, "version=2"]))
+    assert manifest["version"] == "2"
+    assert all("/2/" in shard["path"] for shard in manifest["shards"])
