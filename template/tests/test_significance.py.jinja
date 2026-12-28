@@ -19,6 +19,7 @@ from {{ package_name }}.eval.significance import (
     macro_f1_metric,
     paired_test,
     perplexity_metric,
+    seed_summary,
 )
 
 pytestmark = pytest.mark.unit
@@ -139,6 +140,20 @@ def test_holm() -> None:
     assert holm_adjust([0.9, 0.8]) == [1, 1]
 
 
+def test_seed_summary_matches_a_known_value() -> None:
+    # The differences 1..5: mean 3, SD sqrt(2.5), and t(0.975, 4) = 2.776445.
+    result = seed_summary([0.0] * 5, [1.0, 2.0, 3.0, 4.0, 5.0], seeds=[1, 2, 3, 4, 5])
+    half = 2.776445 * math.sqrt(2.5 / 5)
+    assert result.mean_delta == pytest.approx(3)
+    assert result.std_delta == pytest.approx(math.sqrt(2.5))
+    assert (result.ci_low, result.ci_high) == pytest.approx((3 - half, 3 + half))
+    assert result.n_better == 5
+    loss = seed_summary([1.0, 1.0], [0.5, 1.5], seeds=[1, 2], higher_is_better=False)
+    assert loss.n_better == 1
+    with pytest.raises(ValueError, match="at least 2 seeds"):
+        seed_summary([1.0], [2.0], seeds=[1])
+
+
 def test_align_records() -> None:
     baseline = [{"sample_id": "b", "group_id": "g", "s": 2}, {"sample_id": "a", "group_id": "h"}]
     candidate = [{"sample_id": "a", "group_id": "h"}, {"sample_id": "b", "group_id": "g", "s": 4}]
@@ -200,6 +215,69 @@ def test_evaluate_script_writes_both_reports(tmp_path: Path) -> None:
         ("loss", True),
         ("macro_f1", True),
     ]
+
+
+def write_run(folder: Path, seed: int, shift: float, **config: object) -> Path:
+    """Write what evaluate.py reads of one training run."""
+    folder.mkdir(parents=True)
+    provenance = {"config": {"seed": seed, "model": "a", **config}}
+    (folder / "provenance.json").write_text(json.dumps(provenance), encoding="utf-8")
+    return write_predictions(folder / "predictions_val.jsonl", shift)
+
+
+def sweep(root: Path, name: str, shifts: dict[int, float], **config: object) -> list[str]:
+    return [str(write_run(root / name / str(s), s, x, **config)) for s, x in shifts.items()]
+
+
+def test_evaluate_script_compares_seeds(tmp_path: Path) -> None:
+    baseline = sweep(tmp_path, "a", dict.fromkeys(range(5), 0.0))
+    shifts = {0: 0.1, 1: 0.2, 2: 0.3, 3: 0.4, 4: 0.5}
+    candidate = sweep(tmp_path, "b", shifts, model="b")
+    out = tmp_path / "report.md"
+    options = ["--lower-is-better", "loss", "--group-col", "group_id", "--out-report", str(out)]
+    # The order of the files must not matter: runs are paired by their seed.
+    files = ["--baseline-preds", *baseline, "--candidate-preds", *reversed(candidate)]
+    done = evaluate(*files, *options)
+    assert done.returncode == 0, done.stderr
+
+    report = out.read_text(encoding="utf-8")
+    assert "Samples: 160, in 40 independent groups" in report  # not 5 times as many
+    assert "- Seeds: 0, 1, 2, 3, 4" in report
+    assert "## Variation between seeds" in report
+    assert "compares two trained checkpoints" not in report
+    summary = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    by_seed = {row["metric_name"]: row for row in summary["seed_results"]}
+    assert by_seed["loss"]["deltas"] == pytest.approx([-0.1, -0.2, -0.3, -0.4, -0.5])
+    assert by_seed["loss"]["n_better"] == 5
+    for row in summary["results"]:  # both tables report the same difference
+        assert row["observed_delta"] == pytest.approx(by_seed[row["metric_name"]]["mean_delta"])
+
+    few = evaluate("--baseline-preds", *baseline[:3], "--candidate-preds", *candidate[:3], *options)
+    assert "only 3 seeds" in few.stdout
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        ("unmatched", "different seeds"),
+        ("repeated", "seed 0 twice"),
+        ("mixed", "differ in more than their seed"),
+        ("no provenance", "provenance.json"),
+    ],
+)
+def test_seeds_that_cannot_be_paired_are_errors(tmp_path: Path, problem: str, message: str) -> None:
+    baseline = sweep(tmp_path, "a", {0: 0.0, 1: 0.0})
+    candidate = sweep(tmp_path, "b", {0: 0.5, 2 if problem == "unmatched" else 1: 0.5})
+    if problem == "repeated":
+        candidate[1] = candidate[0]
+    elif problem == "mixed":
+        candidate[1] = str(write_run(tmp_path / "c", 1, 0.5, model="other"))
+    elif problem == "no provenance":
+        (Path(candidate[1]).parent / "provenance.json").unlink()
+    files = ["--baseline-preds", *baseline, "--candidate-preds", *candidate]
+    done = evaluate(*files, "--group-col", "group_id", "--out-report", str(tmp_path / "r.md"))
+    assert done.returncode != 0
+    assert message in done.stderr
 
 
 @pytest.mark.parametrize(

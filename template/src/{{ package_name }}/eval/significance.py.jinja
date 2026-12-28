@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: {{ license }}
-"""Paired significance test over independent units such as people, documents or videos."""
+"""Paired significance test over independent units such as people, documents or videos.
+
+`paired_test` asks whether a difference holds for new data, and `seed_summary` whether it holds
+for new training runs. To claim that a method is better, both have to say yes.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ Metric = Callable[[FloatArray], FloatArray]
 
 FEW_GROUPS = 30
 HIGH_SKEW = 1.0
+FEW_SEEDS = 5
 
 
 class PairedTestResult(BaseModel):
@@ -45,6 +50,21 @@ class PairedTestResult(BaseModel):
     @property
     def is_significant(self) -> bool:
         return self.p_value < self.alpha
+
+
+class SeedSummary(BaseModel):
+    """How much a difference varies between training seeds."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    metric_name: str
+    seeds: tuple[int, ...]
+    deltas: tuple[float, ...]  # candidate - baseline for each seed
+    mean_delta: float
+    std_delta: float
+    ci_low: float
+    ci_high: float
+    n_better: int  # seeds in which the candidate is better
 
 
 def mean_metric(sums: FloatArray) -> FloatArray:
@@ -179,6 +199,41 @@ def paired_test(
         seed=seed,
         skewness=skewness,
         cautions=_cautions(n, skewness),
+    )
+
+
+def seed_summary(
+    baseline: Sequence[float],
+    candidate: Sequence[float],
+    *,
+    seeds: Sequence[int],
+    metric_name: str = "score",
+    higher_is_better: bool = True,
+    alpha: float = 0.05,
+) -> SeedSummary:
+    """Summarize one result per seed and system, with a paired t-interval over seeds.
+
+    Swapping labels, as `paired_test` does, cannot work here: with 5 seeds the smallest
+    two-sided p-value is 2 / 2**5 = 0.0625. The t-interval assumes that the differences are
+    roughly normal, which so few seeds cannot show.
+    """
+    if not len(baseline) == len(candidate) == len(seeds):
+        raise ValueError(f"{len(baseline)} and {len(candidate)} results for {len(seeds)} seeds")
+    n = len(seeds)
+    if n < 2:
+        raise ValueError("variation between seeds needs at least 2 seeds")
+    deltas = np.asarray(candidate, dtype=np.float64) - np.asarray(baseline, dtype=np.float64)
+    mean, std = float(deltas.mean()), float(deltas.std(ddof=1))
+    half = float(stats.t.ppf(1 - alpha / 2, n - 1)) * std / float(np.sqrt(n))
+    return SeedSummary(
+        metric_name=metric_name,
+        seeds=tuple(seeds),
+        deltas=tuple(deltas.tolist()),
+        mean_delta=mean,
+        std_delta=std,
+        ci_low=mean - half,
+        ci_high=mean + half,
+        n_better=int(np.sum(deltas > 0 if higher_is_better else deltas < 0)),
     )
 
 
