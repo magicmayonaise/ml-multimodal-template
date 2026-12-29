@@ -173,6 +173,68 @@ def test_workflow_guide_matches_the_project(tmp_path: Path, answers: dict[str, b
     assert all(f"[{title}](#" in guide for title in scenarios)
 
 
+def folders(root: Path) -> set[str]:
+    found = (p.relative_to(root) for p in root.rglob("*") if p.is_dir())
+    return {p.as_posix() for p in found if ".git" not in p.parts}
+
+
+def readme_blocks() -> list[str]:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    return re.findall(r"^```text\n(.*?)^```", readme, re.M | re.S)
+
+
+def readme_message(start: str) -> str:
+    (block,) = [block for block in readme_blocks() if block.startswith(start)]
+    return block
+
+
+def readme_tree(root: str) -> dict[str, str]:
+    """Return every path of one folder tree in the README, with its comment."""
+    (block,) = [block for block in readme_blocks() if block.startswith(f"{root}/\n")]
+    parents: list[str] = []
+    tree: dict[str, str] = {}
+    for line in block.splitlines()[1:]:
+        match = re.fullmatch(r"((?:│   |    )*)(?:├── |└── )(\S+)(?: +# (.+))?", line)
+        assert match, line
+        indent, name, comment = match.groups()
+        parents = [*parents[: len(indent) // 4], name]
+        tree["".join(parents)] = comment or ""
+    return tree
+
+
+def test_readme_shows_the_project_folders(tmp_path: Path) -> None:
+    full, minimal = render(tmp_path / "full", **FULL), render(tmp_path / "minimal", **MINIMAL)
+    tree = {
+        path.replace("<package_name>", "my_ml_project"): comment
+        for path, comment in readme_tree("my-project").items()
+    }
+    shown = {path.rstrip("/") for path in tree if path.endswith("/")}
+    assert shown == folders(full)
+    assert not [path for path in tree if not (full / path).exists()]
+
+    # Every folder that needs an option names it, or is inside a folder that does.
+    optional = {path.rstrip("/") for path, comment in tree.items() if "(include_" in comment}
+    covered = {f for f in shown if any(f"{f}/".startswith(f"{path}/") for path in optional)}
+    assert covered == folders(full) - folders(minimal)
+
+
+def test_readme_shows_the_repository_folders() -> None:
+    files = [Path(f) for f in run(ROOT, "git", "ls-files", "-z").split("\0") if f]
+    # The project folders inside template/ have their own tree.
+    real = {parent.as_posix() for f in files for parent in f.parents if f.parts[0] != "template"}
+    tree = readme_tree("ml-multimodal-template")
+    shown = {path.rstrip("/") for path in tree if path.endswith("/")}
+    assert shown == (real | {"template"}) - {"."}
+    assert not [path for path in tree if not (ROOT / path).exists()]
+
+
+def test_readme_quotes_ruff(tmp_path: Path) -> None:
+    project = render(tmp_path / "p", **MINIMAL)
+    (project / "src" / "my_ml_project" / "bad.py").write_text("import pickle\n")
+    output = run(project, "ruff", "check", "--no-cache", ".", ok=False)
+    assert readme_message("TID251").strip() in output
+
+
 def test_awkward_text_is_escaped(tmp_path: Path) -> None:
     text = 'Say "hi" & 5 < 6 \\ naïve \U0001f600'
     project = render(tmp_path / "p", description=text, author_name="Zoë O'Neil")
@@ -286,11 +348,12 @@ def check_that_gates_can_fail(project: Path) -> None:
     tests = ("uv", "run", "--no-sync", "pytest", "-q", "tests/test_architecture.py")
     layers = ("uv", "run", "--no-sync", "lint-imports", "--no-logo")
     types = ("uv", "run", "--no-sync", "ty", "check")
+    wrong_type = readme_message("error[invalid-assignment]").strip()
     upward = "\nfrom my_ml_project.training import losses  # noqa: E402, F401\n"
     mistakes = [
         (package / "models" / "system.py", upward, layers, "not allowed to import"),
         (package / "extra.py", "", layers, "extra"),
-        (package / "utils" / "hashing.py", '\nCOUNT: int = "one"\n', types, "invalid-assignment"),
+        (package / "utils" / "hashing.py", '\nCOUNT: int = "one"\n', types, wrong_type),
         (project / "configs/hardware/mps.yaml", "\nspeling: 1\n", tests, "speling"),
         (project / "TASK-stray.md", "x\n", tests, "TASK-stray.md"),
     ]
@@ -352,6 +415,11 @@ def test_minimal_project_works(tmp_path: Path) -> None:
     profile = ("hardware=mps", "hardware.device=cpu", "hardware.batch_size=8")
     output = train(project, *profile, "train.max_steps=4", "tracking.enabled=false", resume)
     assert "steps: 4" in output
+
+    # The README quotes this command and its message.
+    command = "uv run python scripts/train.py hardware=cpu_smoke train.learning_rate=-1"
+    assert command in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert readme_message("1 validation error") in run(project, *command.split(), ok=False)
 
     # A forgotten hardware profile is an error, not a silent two-step run.
     message = run(project, "uv", "run", "--no-sync", "python", "scripts/train.py", ok=False)
