@@ -79,6 +79,7 @@ def write_dataset(root: Path, samples: list[Sample]) -> DatasetManifest:
 
 def test_valid_sample_table_passes() -> None:
     assert len(validate_sample_table(table())) == 3
+    assert "camera" in validate_sample_table(table(camera=["left", "right", "left"]))
 
 
 @pytest.mark.parametrize(

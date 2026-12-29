@@ -234,6 +234,7 @@ class SampleTable(pa.DataFrameModel):
     """One row per sample. Rename the `has_*` columns to match your modalities.
 
     `group_id` is the independent unit: the person, document, session or video of a sample.
+    Extra columns are allowed.
     """
 
     sample_id: Series[str] = pa.Field(nullable=False, str_length={"min_value": 1})
@@ -242,9 +243,6 @@ class SampleTable(pa.DataFrameModel):
     has_image: Series[bool] = pa.Field(nullable=False)
     has_text: Series[bool] = pa.Field(nullable=False)
     target: Series[int] = pa.Field(nullable=False, ge=0)
-
-    class Config(pa.DataFrameModel.Config):
-        strict = False
 
     @pa.dataframe_check(error="every sample needs at least one modality")
     @classmethod
