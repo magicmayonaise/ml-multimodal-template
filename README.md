@@ -103,15 +103,15 @@ Every generated project comes with these set up. Ruff and ty read the code witho
 
 | Tool | What it catches | Set up in | Runs with |
 | --- | --- | --- | --- |
-| [Ruff](https://docs.astral.sh/ruff/) | Likely bugs, missing types on arguments, banned imports, formatting | `[tool.ruff]` in `pyproject.toml` | `just check`, `just fix`, every commit, CI |
+| [Ruff](https://docs.astral.sh/ruff/) | Likely bugs, banned imports, formatting, and arguments without a type in `src/` | `[tool.ruff]` in `pyproject.toml` | `just check`, `just fix`, every commit, CI |
 | [ty](https://docs.astral.sh/ty/) | Values used as the wrong type | `[tool.ty]` in `pyproject.toml` | `just check`, CI |
-| [Pydantic](https://pydantic.dev/docs/validation/latest/get-started/) | Wrong settings and broken data manifests | `src/<package_name>/contracts.py` | `scripts/train.py`, and any code that loads a manifest |
+| [Pydantic](https://pydantic.dev/docs/validation/latest/get-started/) | Wrong settings and broken data manifests | `src/<package_name>/contracts.py` | `scripts/train.py`, `scripts/predict.py`, and any code that loads a manifest |
 
 ### Ruff
 
-`just check` reports problems and changes nothing. `just fix` repairs what Ruff can repair safely and formats the code. `just setup` also installs a commit hook that does the same for the files you commit.
+`just check` reports problems and changes nothing. `just fix` repairs what Ruff can repair safely and formats the code. `just setup` also installs a commit hook that does the same for the files you commit. If the hook changes a file, the commit stops: add the file and commit again.
 
-Besides the usual rules, the project bans a few imports and says what to use instead. With `import pickle` in a file, `just check` stops with:
+Besides the usual rules, the project bans a few imports and says what to use instead. With `import pickle` in a file, `just check` stops and says:
 
 ```text
 TID251 `pickle` is banned: Loading a pickle can run code. Use safetensors, Parquet or JSON.
@@ -131,7 +131,7 @@ COUNT: int = "one"
 error[invalid-assignment]: Object of type `Literal["one"]` is not assignable to `int`
 ```
 
-Warnings fail the check too, and `ty` takes the Python version from `requires-python`. The commit hook does not run ty, so run `just check` before you push.
+Warnings fail the check too. The commit hook does not run ty, so run `just check` before you push.
 
 ### Pydantic
 
@@ -145,7 +145,7 @@ class TrainSettings(_Contract):
     # ... and the other training settings
 ```
 
-`scripts/train.py` checks the whole configuration before it loads data or a model. This run stops at once:
+`scripts/train.py` checks the whole configuration before it loads data or a model. This run stops at once, and the error says why:
 
 ```bash
 uv run python scripts/train.py hardware=cpu_smoke train.learning_rate=-1
@@ -166,6 +166,8 @@ A misspelled name in a config file is an error too, because the classes accept n
 > **From a version without `group_id`:** shards and manifests now use schema version 2. Add a `group_id` column to your shards, set `schema_version` to 2 and add `data/manifests/licenses.yaml`. In your own configs, replace `deterministic: true` with `determinism: strict`.
 
 > **If you have your own synthetic data config:** add `seed: 42` to it. The data no longer follows the training seed.
+
+> **From a version with basedpyright:** ty now checks the types. Run `just setup` (or `just setup-gpu`) after the update and commit `uv.lock`, or `just check` fails. Replace your own `# pyright: ignore` comments with `# ty: ignore`.
 
 > Switching an option off deletes its files, including your edits to them.
 

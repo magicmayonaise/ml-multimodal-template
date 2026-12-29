@@ -110,8 +110,12 @@ target-version = "py{{ python_version | replace('.', '') }}"
 src = ["src"]
 
 [tool.ruff.lint]
-# ANN001 to ANN003 ask for a type on every argument. ty does not report missing ones.
+# ANN001 to ANN003 ask for a type on every argument in src/. ty does not report missing ones.
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "ANN001", "ANN002", "ANN003", "TID251"]
+
+# Notebooks, scripts and tests may leave types out.
+[tool.ruff.lint.per-file-ignores]
+"!src/**" = ["ANN"]
 
 # The offline/online wall: curation frameworks stay in curation/.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]

@@ -226,6 +226,20 @@ def test_curation_imports_are_banned_in_the_package(tmp_path: Path) -> None:
     assert "fine.py" not in output
 
 
+def test_only_the_package_needs_types(tmp_path: Path) -> None:
+    project = render(tmp_path / "p", **MINIMAL)
+    source = "def area(width, height):\n    return width * height\n"
+    (project / "src" / "my_ml_project" / "area.py").write_text(source)
+    (project / "tests" / "area.py").write_text(source)
+    cell = {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None}
+    cells = [cell | {"id": "a", "source": source.rstrip()}]
+    notebook = {"cells": cells, "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+    (project / "notebooks" / "look.ipynb").write_text(json.dumps(notebook))
+    output = run(project, "ruff", "check", "--no-cache", "--output-format=concise", ".", ok=False)
+    assert output.count("ANN001") == 2
+    assert "notebooks" not in output and "tests" not in output
+
+
 def test_update_applies_template_changes(tmp_path: Path) -> None:
     source = tmp_path / "template"
     shutil.copytree(
