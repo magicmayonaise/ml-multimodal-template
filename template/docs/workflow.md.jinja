@@ -205,7 +205,7 @@ Find the job that failed: `gh pr checks`, then `gh run view --log-failed`.
 | --- | --- | --- |
 | `uv sync --locked` fails | `uv.lock` is missing or older than `pyproject.toml` | `uv lock`, then commit `uv.lock` |
 | `ruff` | The commit skipped the hooks | `just fix`, then `just check` |
-| `ty` | A value has the wrong type. The commit hooks do not check types | Correct the line that it names, then `just check` |
+| `ty` | A value has the wrong type, and the commit skipped the hooks | Correct the line that it names, then `just check` |
 | `lint-imports` | A layer imports from a layer above it, or a new module is not listed | Move the code, or add the module to `pyproject.toml` |
 | A test fails only in CI | Something depends on your machine: a file, a GPU, an order | Reproduce it in a fresh clone with `just setup` and `just ci` |
 | `secrets` | A key is in the git history | [A secret was committed](#a-secret-was-committed) |

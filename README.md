@@ -104,7 +104,7 @@ Every generated project comes with these set up. Ruff and ty read the code witho
 | Tool | What it catches | Set up in | Runs with |
 | --- | --- | --- | --- |
 | [Ruff](https://docs.astral.sh/ruff/) | Likely bugs, banned imports, formatting, and arguments without a type in `src/` | `[tool.ruff]` in `pyproject.toml` | `just check`, `just fix`, every commit, CI |
-| [ty](https://docs.astral.sh/ty/) | Values used as the wrong type | `[tool.ty]` in `pyproject.toml` | `just check`, CI |
+| [ty](https://docs.astral.sh/ty/) | Values used as the wrong type | `[tool.ty]` in `pyproject.toml` | `just check`, every commit, CI |
 | [Pydantic](https://pydantic.dev/docs/validation/latest/get-started/) | Wrong settings and broken data manifests | `src/<package_name>/contracts.py` | `scripts/train.py`, `scripts/predict.py`, and any code that loads a manifest |
 
 ### Ruff
@@ -131,7 +131,7 @@ COUNT: int = "one"
 error[invalid-assignment]: Object of type `Literal["one"]` is not assignable to `int`
 ```
 
-Warnings fail the check too. The commit hook does not run ty, so run `just check` before you push.
+Warnings fail the check too. The commit hook runs ty as well, so a commit with a type error in `src/` stops until you fix it. To save unfinished work anyway, commit with `SKIP=ty git commit`. The other hooks still run, and CI still checks the types.
 
 ### Pydantic
 

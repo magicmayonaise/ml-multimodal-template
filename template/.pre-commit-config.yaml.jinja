@@ -34,6 +34,12 @@ repos:
         entry: uv run --no-sync nbstripout
         language: system
         types: [jupyter]
+      - id: ty
+        name: ty
+        entry: uv run --no-sync ty check
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
       - id: lint-imports
         name: import layers
         entry: uv run --no-sync lint-imports --no-logo
