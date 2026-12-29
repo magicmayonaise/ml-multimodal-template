@@ -19,15 +19,15 @@ The commands use `hardware=cuda_8gb`. Replace it with your profile: `mps`, `clou
 | I want to change | Open | Then run |
 | --- | --- | --- |
 | The question or the plan | `specs/INTENT.md`, `specs/SPEC.md`, `specs/PLAN.md` | Commit it before you train |
-| One experiment | A copy of `configs/experiment/exp_001_baseline.yaml` | `scripts/train.py` with `experiment=<name>` |
+| One experiment | A copy of `configs/experiment/exp_001_baseline.yaml` | `scripts/train.py` with `hardware=cuda_8gb experiment=<name>` |
 | A setting, or add a new one | `configs/train.yaml`, and its class in `src/{{ package_name }}/contracts.py` | `just ci` |
-| The dataset | [Bring in a real dataset](#bring-in-a-real-dataset) | `just ci` |
+| The dataset | [Bring in a real dataset](#bring-in-a-real-dataset) | `scripts/train.py` with `hardware=cpu_smoke data=<name>` |
 | The model | `src/{{ package_name }}/models/system.py` | `just test tests/test_shapes.py` |
 | The loss | `src/{{ package_name }}/training/losses.py` | `just test` |
 | A metric | `src/{{ package_name }}/eval/metrics.py` | `just test tests/test_metrics.py` |
 | The packages | `pyproject.toml` | `just setup` or `just setup-gpu`, then commit `uv.lock` |
 
-Leave `uv.lock`, `.copier-answers.yml` and everything in `runs/` to the tools that write them.
+Leave `uv.lock`, `.copier-answers.yml` and everything in `runs/` and `data/curated/` to the tools that write them.
 
 ## The everyday loop
 
