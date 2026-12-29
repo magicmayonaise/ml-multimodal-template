@@ -47,7 +47,6 @@ Repository = "https://github.com/{{ github_username }}/{{ project_slug }}"
 
 [dependency-groups]
 dev = [
-  "basedpyright>=1.30",
   "hypothesis>=6.120",
   "import-linter>=2.18",
   "nbstripout>=0.8",
@@ -55,6 +54,7 @@ dev = [
   "pre-commit>=4.0",
   "pytest>=8.3",
   "ruff>=0.15",
+  "ty>=1.5",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -110,7 +110,8 @@ target-version = "py{{ python_version | replace('.', '') }}"
 src = ["src"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251"]
+# ANN001 to ANN003 ask for a type on every argument. ty does not report missing ones.
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "ANN001", "ANN002", "ANN003", "TID251"]
 
 # The offline/online wall: curation frameworks stay in curation/.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
@@ -119,15 +120,12 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251"]
 "pickle".msg = "Loading a pickle can run code. Use safetensors, Parquet or JSON."
 "torch.load".msg = "Use load_checkpoint from {{ package_name }}.utils.checkpoint."
 
-[tool.basedpyright]
+# ty takes the Python version from `requires-python`, and warnings fail the check too.
+[tool.ty.src]
 include = ["src"]
-pythonVersion = "{{ python_version }}"
-typeCheckingMode = "standard"
-reportMissingParameterType = "error"
-reportMissingTypeArgument = "error"
-reportUnnecessaryTypeIgnoreComment = "error"
-reportUnusedImport = "error"
-reportUnusedVariable = "error"
+
+[tool.ty.rules]
+missing-type-argument = "error"
 
 [tool.importlinter]
 root_package = "{{ package_name }}"

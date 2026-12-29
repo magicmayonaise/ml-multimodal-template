@@ -26,7 +26,7 @@ just ci          # check, test, and train two small models
 - A trivial baseline, and one command that trains it and the model and compares them.
 - Bit-exact reproducibility tests on the CPU, exact resume from a checkpoint, and a `provenance.json` for every run.
 - Configuration that is validated before a run starts, so a misspelled option is an error.
-- Ruff, basedpyright, import-linter, pre-commit, gitleaks, property-based tests and an overfit-one-batch test.
+- Ruff, ty, import-linter, pre-commit, gitleaks, property-based tests and an overfit-one-batch test.
 
 ## Options
 
@@ -97,14 +97,14 @@ my-project/
 └── pyproject.toml         # Dependencies and tool settings
 ```
 
-## Ruff, type checking and Pydantic
+## Ruff, ty and Pydantic
 
-Every generated project comes with these set up. Ruff and basedpyright read the code without running it. Pydantic checks the values while a script runs.
+Every generated project comes with these set up. Ruff and ty read the code without running it. Pydantic checks the values while a script runs.
 
 | Tool | What it catches | Set up in | Runs with |
 | --- | --- | --- | --- |
-| [Ruff](https://docs.astral.sh/ruff/) | Likely bugs, unused or banned imports, formatting | `[tool.ruff]` in `pyproject.toml` | `just check`, `just fix`, every commit, CI |
-| [basedpyright](https://github.com/detachhead/basedpyright) | Code that uses a value as the wrong type | `[tool.basedpyright]` in `pyproject.toml` | `just check`, CI |
+| [Ruff](https://docs.astral.sh/ruff/) | Likely bugs, missing types on arguments, banned imports, formatting | `[tool.ruff]` in `pyproject.toml` | `just check`, `just fix`, every commit, CI |
+| [ty](https://docs.astral.sh/ty/) | Values used as the wrong type | `[tool.ty]` in `pyproject.toml` | `just check`, CI |
 | [Pydantic](https://pydantic.dev/docs/validation/latest/get-started/) | Wrong settings and broken data manifests | `src/<package_name>/contracts.py` | `scripts/train.py`, and any code that loads a manifest |
 
 ### Ruff
@@ -118,6 +118,20 @@ TID251 `pickle` is banned: Loading a pickle can run code. Use safetensors, Parqu
 ```
 
 The other bans are `torch.load`, and `ray` and `nemo_curator` outside `curation/`. To add one, extend `[tool.ruff.lint.flake8-tidy-imports.banned-api]`.
+
+### ty
+
+ty compares the types in `src/` with how the code uses them. If you add this line to a module, `just check` stops:
+
+```python
+COUNT: int = "one"
+```
+
+```text
+error[invalid-assignment]: Object of type `Literal["one"]` is not assignable to `int`
+```
+
+Warnings fail the check too, and `ty` takes the Python version from `requires-python`. The commit hook does not run ty, so run `just check` before you push.
 
 ### Pydantic
 

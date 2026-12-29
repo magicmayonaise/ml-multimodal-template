@@ -271,15 +271,18 @@ def check_that_gates_can_fail(project: Path) -> None:
     package = project / "src" / "my_ml_project"
     tests = ("uv", "run", "--no-sync", "pytest", "-q", "tests/test_architecture.py")
     layers = ("uv", "run", "--no-sync", "lint-imports", "--no-logo")
+    types = ("uv", "run", "--no-sync", "ty", "check")
     upward = "\nfrom my_ml_project.training import losses  # noqa: E402, F401\n"
     mistakes = [
         (package / "models" / "system.py", upward, layers, "not allowed to import"),
         (package / "extra.py", "", layers, "extra"),
+        (package / "utils" / "hashing.py", '\nCOUNT: int = "one"\n', types, "invalid-assignment"),
         (project / "configs/hardware/mps.yaml", "\nspeling: 1\n", tests, "speling"),
         (project / "TASK-stray.md", "x\n", tests, "TASK-stray.md"),
     ]
     run(project, *tests)
     run(project, *layers)
+    run(project, *types)
     for path, text, command, reason in mistakes:
         original = path.read_text(encoding="utf-8") if path.exists() else None
         path.write_text((original or "") + text, encoding="utf-8")
