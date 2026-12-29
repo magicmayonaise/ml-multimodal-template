@@ -415,6 +415,21 @@ def test_full_project_works(tmp_path: Path) -> None:
     # Curation runs in its own environment, and training accepts what it produces.
     run(project, "just", "test-curation")
     run(project, "just", "curate")
+
+    # The curation tests still pass with a real dataset, although CI does not have its raw data.
+    pipeline = project / "curation" / "pipelines" / "run.py"
+    settings = project / "curation" / "configs" / "base_ray.yaml"
+    originals = {path: path.read_text(encoding="utf-8") for path in (pipeline, settings)}
+    stub = "return synthetic_records(cfg)"
+    no_data = originals[pipeline].replace(stub, "raise FileNotFoundError")
+    renamed = originals[settings].replace("name: multimodal_v1", "name: my_dataset")
+    assert no_data != originals[pipeline] and renamed != originals[settings]
+    pipeline.write_text(no_data, encoding="utf-8")
+    settings.write_text(renamed, encoding="utf-8")
+    run(project, "just", "test-curation")
+    for path, original in originals.items():
+        path.write_text(original, encoding="utf-8")
+
     training = ("hardware=cpu_smoke", "tracking.enabled=true", "data=multimodal_v1")
     train(project, *training)
     newest = newest_run(project)

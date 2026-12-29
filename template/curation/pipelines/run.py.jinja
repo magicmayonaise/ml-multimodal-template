@@ -30,6 +30,11 @@ Record = dict[str, Any]
 
 
 def load_records(cfg: Record) -> list[Record]:
+    """Read the raw records. Replace this body for real data."""
+    return synthetic_records(cfg)
+
+
+def synthetic_records(cfg: Record) -> list[Record]:
     """Create noisy records, including the kinds of defects that curation removes."""
     source, dims = cfg["source"], cfg["modality_dims"]
     rng = np.random.default_rng(source["seed"])
