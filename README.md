@@ -97,6 +97,56 @@ my-project/
 └── pyproject.toml         # Dependencies and tool settings
 ```
 
+## Ruff, type checking and Pydantic
+
+Every generated project comes with these set up. Ruff and basedpyright read the code without running it. Pydantic checks the values while a script runs.
+
+| Tool | What it catches | Set up in | Runs with |
+| --- | --- | --- | --- |
+| [Ruff](https://docs.astral.sh/ruff/) | Likely bugs, unused or banned imports, formatting | `[tool.ruff]` in `pyproject.toml` | `just check`, `just fix`, every commit, CI |
+| [basedpyright](https://github.com/detachhead/basedpyright) | Code that uses a value as the wrong type | `[tool.basedpyright]` in `pyproject.toml` | `just check`, CI |
+| [Pydantic](https://pydantic.dev/docs/validation/latest/get-started/) | Wrong settings and broken data manifests | `src/<package_name>/contracts.py` | `scripts/train.py`, and any code that loads a manifest |
+
+### Ruff
+
+`just check` reports problems and changes nothing. `just fix` repairs what Ruff can repair safely and formats the code. `just setup` also installs a commit hook that does the same for the files you commit.
+
+Besides the usual rules, the project bans a few imports and says what to use instead. With `import pickle` in a file, `just check` stops with:
+
+```text
+TID251 `pickle` is banned: Loading a pickle can run code. Use safetensors, Parquet or JSON.
+```
+
+The other bans are `torch.load`, and `ray` and `nemo_curator` outside `curation/`. To add one, extend `[tool.ruff.lint.flake8-tidy-imports.banned-api]`.
+
+### Pydantic
+
+Each part of the configuration has a class in `contracts.py` that lists its fields and the values they accept:
+
+```python
+class TrainSettings(_Contract):
+    max_steps: PositiveInt
+    learning_rate: PositiveFloat
+    modality_dropout: Annotated[float, Field(ge=0, lt=1)]
+    # ... and the other training settings
+```
+
+`scripts/train.py` checks the whole configuration before it loads data or a model. This run stops at once:
+
+```bash
+uv run python scripts/train.py hardware=cpu_smoke train.learning_rate=-1
+```
+
+```text
+1 validation error for RunConfig
+train.learning_rate
+  Input should be greater than 0 [type=greater_than, input_value=-1, input_type=int]
+```
+
+A misspelled name in a config file is an error too, because the classes accept no extra fields. To add a setting, add it to the class and to the matching file in `configs/`.
+
+`contracts.py` also describes the data manifests and dataset licenses, so a shard with a malformed checksum or a path outside the data folder is rejected.
+
 ## Update a project
 
 > **From a version without `group_id`:** shards and manifests now use schema version 2. Add a `group_id` column to your shards, set `schema_version` to 2 and add `data/manifests/licenses.yaml`. In your own configs, replace `deterministic: true` with `determinism: strict`.
