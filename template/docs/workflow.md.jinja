@@ -14,6 +14,21 @@ How to run this project from an idea to a result you can defend. Read [The every
 
 The commands use `hardware=cuda_8gb`. Replace it with your profile: `mps`, `cloud_gpu`, or `cpu_smoke` for a two-step trial.
 
+## Which file do I open?
+
+| I want to change | Open | Then run |
+| --- | --- | --- |
+| The question or the plan | `specs/INTENT.md`, `specs/SPEC.md`, `specs/PLAN.md` | Commit it before you train |
+| One experiment | A copy of `configs/experiment/exp_001_baseline.yaml` | `scripts/train.py` with `experiment=<name>` |
+| A setting, or add a new one | `configs/train.yaml`, and its class in `src/{{ package_name }}/contracts.py` | `just ci` |
+| The dataset | [Bring in a real dataset](#bring-in-a-real-dataset) | `just ci` |
+| The model | `src/{{ package_name }}/models/system.py` | `just test tests/test_shapes.py` |
+| The loss | `src/{{ package_name }}/training/losses.py` | `just test` |
+| A metric | `src/{{ package_name }}/eval/metrics.py` | `just test tests/test_metrics.py` |
+| The packages | `pyproject.toml` | `just setup` or `just setup-gpu`, then commit `uv.lock` |
+
+Leave `uv.lock`, `.copier-answers.yml` and everything in `runs/` to the tools that write them.
+
 ## The everyday loop
 
 ```mermaid
@@ -87,7 +102,7 @@ gh pr create --draft --fill
 2. **Count the groups, not the samples.** `just evaluate` refuses fewer than 6 groups and adds a note below 30. With an 80/10/10 split, 30 validation groups need about 300 groups in total.
 3. **Record the license** in `data/manifests/licenses.yaml`, with the clause copied from the real license.
 {%- if include_curator %}
-4. **Write the pipeline.** Replace `load_records` and `filter_records` in `curation/pipelines/run.py`, set the name and `modality_dims` in `curation/configs/base_ray.yaml`, then run `just curate` and `just test-curation`. Whole groups go to one split automatically.
+4. **Write the pipeline.** In `curation/pipelines/run.py`, replace the body of `load_records`, and extend `filter_records` for the defects in your data. Set the name and `modality_dims` in `curation/configs/base_ray.yaml`, then run `just curate` and `just test-curation`. Whole groups go to one split automatically. The tests keep using small synthetic records, because CI does not have your raw data.
 5. **Read the drop report** in `reports/curation/`. Look at a few dropped records yourself.
 {%- else %}
 4. **Write the shards** to `data/curated/` with `write_parquet_shard` from `src/{{ package_name }}/data/datasets.py`. Put whole groups in one split, for example by a hash of the `group_id`.
@@ -132,7 +147,7 @@ Then open the report in `reports/eval/`, write its Interpretation section, and c
 
 **Situation:** you want to claim that gated fusion is better than mean fusion. One run of each only compares two checkpoints.
 
-1. Write the comparison, the metric and the seeds in `specs/PLAN.md` before you start.
+1. Write the comparison, the metric and the seeds in `specs/PLAN.md` before you start, and **commit** it. With an uncommitted plan, every run records `"dirty": true`.
 2. Change **one** thing, and train both sides with the same seeds:
 
 ```bash
@@ -394,9 +409,10 @@ uv run python scripts/sync_hf.py push multimodal_v1 --repo-id my-name/my-data --
 uv run python scripts/sync_hf.py push multimodal_v1 --repo-id my-name/my-data
 ```
 
-The upload prints a revision. Everyone else pulls exactly that one:
+The upload prints a revision. Everyone else pulls exactly that one. Uploads are private, so they need access to the dataset and have to log in on their machine first:
 
 ```bash
+uv run hf auth login
 uv run python scripts/sync_hf.py pull multimodal_v1 --repo-id my-name/my-data --revision 1a2b3c4
 ```
 
