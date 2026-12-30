@@ -256,6 +256,42 @@ def test_evaluate_script_compares_seeds(tmp_path: Path) -> None:
     assert "only 3 seeds" in few.stdout
 
 
+def test_reports_say_where_the_numbers_come_from(tmp_path: Path) -> None:
+    def name_run(path: Path, label: str, dirty: bool, checksum: str) -> None:
+        file = path.parent / "provenance.json"
+        provenance = json.loads(file.read_text(encoding="utf-8"))
+        provenance["run"] = {"name": f"run-{label}", "label": label, "group": f"{label}-1a2b3c"}
+        provenance["git"] = {"commit": "1a2b3c4d5e", "dirty": dirty}
+        provenance["manifest"] = {"path": "m.json", "sha256": checksum * 64}
+        provenance["config"]["data"] = {"manifest": "data/manifests/mine.json"}
+        file.write_text(json.dumps(provenance), encoding="utf-8")
+
+    for label, shift in (("mean", 0.0), ("gated", 0.5)):
+        path = write_run(tmp_path / "runs" / f"x_{label}_y", 1, shift)
+        name_run(path, label, dirty=label == "gated", checksum="a" if label == "mean" else "b")
+    # The quotes keep the shell from expanding *, as PowerShell never does.
+    files = [f"runs/*_{label}_*/predictions_val.jsonl" for label in ("mean", "gated")]
+    command = [sys.executable, str(EVALUATE), "--group-col", "group_id"]
+    command += ["--baseline-preds", files[0], "--candidate-preds", files[1]]
+    done = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0, done.stderr
+
+    (report,) = (tmp_path / "reports" / "eval").glob("*_mean-vs-gated.md")
+    text = report.read_text(encoding="utf-8")
+    assert "| baseline | `run-mean` | 1a2b3c4 | mine@aaaaaaa |" in text
+    assert "| candidate | `run-gated` | 1a2b3c4, uncommitted changes | mine@bbbbbbb |" in text
+    assert "1 of 2 runs used uncommitted code" in text
+    assert "different data: mine@aaaaaaa, mine@bbbbbbb" in text
+    assert "both sides used the same settings" in text  # two labels, but nothing was changed
+    assert "To be written" not in text  # the conclusion goes to the logbook
+    summary = json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))
+    assert [run["label"] for run in summary["runs"]] == ["mean", "gated"]
+
+    done = evaluate(*command[2:-1], "nothing/*.jsonl")
+    assert done.returncode != 0
+    assert "nothing matches" in done.stderr
+
+
 @pytest.mark.parametrize(
     ("problem", "message"),
     [

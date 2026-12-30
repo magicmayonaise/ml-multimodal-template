@@ -3,9 +3,16 @@
 
 python scripts/train.py hardware=cpu_smoke data=dev_tiny
 python scripts/train.py hardware=cuda_8gb experiment=exp_001_baseline
-python scripts/train.py hardware=mps resume=runs/<date>/<time>/checkpoint.pt
+python scripts/train.py -m hardware=cuda_8gb name=fusion-mean model.fusion=mean seed=1,2,3,4,5
+python scripts/train.py hardware=mps resume=runs/<run>/checkpoint.pt
+
+The result goes to runs/<run>/. The name of the run is built here, from the start time, your
+label, the platform, the seed and the commit. See utils/naming.py.
 """
 
+import re
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import hydra
@@ -14,6 +21,56 @@ from omegaconf import DictConfig, OmegaConf
 
 from {{ package_name }}.contracts import RunConfig
 from {{ package_name }}.training.loop import run_experiment
+from {{ package_name }}.utils.naming import (
+    SCRATCH,
+    RunName,
+    choose_label,
+    detect_platform,
+)
+from {{ package_name }}.utils.reproducibility import git_state
+
+SCRATCH_DIR = Path("runs") / SCRATCH
+
+
+def build_run_name(name: str | None, experiment: str | None, seed: int, job: int | None) -> str:
+    """Name the folder of a run. configs/train.yaml calls this as ${run_name:...}."""
+    git = git_state()
+    commit = git["commit"]
+    return str(
+        RunName(
+            started_at=datetime.now(UTC),
+            label=choose_label(name, experiment),
+            platform=detect_platform(),
+            seed=seed,
+            commit=commit[:7] if commit else "nogit",
+            dirty=bool(commit and git["dirty"]),
+            job=job,
+        )
+    )
+
+
+def refuse_typed_folders(arguments: list[str]) -> None:
+    """Stop before Hydra creates or overwrites a folder. `just smoke` has the only exception."""
+    for argument in arguments:
+        if not re.match(r"[+~]*hydra\.(run|sweep)\b", argument):
+            continue
+        key, _, value = argument.partition("=")
+        is_scratch = key == "hydra.run.dir" and Path(value).parent == SCRATCH_DIR
+        if not is_scratch or "hardware=cpu_smoke" not in arguments:
+            sys.exit(
+                f"{argument}: the folder of a run gets its name from the code, so that it always "
+                "matches the tracker and the logbook. Use name=<label> to add your own words, "
+                "such as name=fusion-mean"
+            )
+
+
+def check_run_dir(run_dir: Path, seed: int) -> bool:
+    """Check a folder that a config file may have set. Return whether it is a scratch folder."""
+    if run_dir.parent == SCRATCH_DIR.absolute():
+        return True
+    if run_dir.parent != Path("runs").absolute() or RunName.parse(run_dir.name).seed != seed:
+        raise ValueError(f"{run_dir}: do not change hydra.run or hydra.sweep in a config file")
+    return False
 
 
 @hydra.main(version_base="1.3", config_path="../configs", config_name="train")
@@ -22,10 +79,13 @@ def main(cfg: DictConfig) -> None:
     raw = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
     config = RunConfig.model_validate(raw)
     run_dir = Path(HydraConfig.get().runtime.output_dir)
-    for key, value in run_experiment(config, run_dir).items():
+    is_scratch = check_run_dir(run_dir, config.seed)
+    for key, value in run_experiment(config, run_dir, overwrite=is_scratch).items():
         print(f"{key}: {value}")
     print(f"run_dir: {run_dir}")
 
 
 if __name__ == "__main__":
+    refuse_typed_folders(sys.argv[1:])
+    OmegaConf.register_new_resolver("run_name", build_run_name)
     main()

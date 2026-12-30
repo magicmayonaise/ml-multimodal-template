@@ -9,6 +9,7 @@ import os
 import platform
 import random
 import subprocess
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -49,23 +50,33 @@ def find_project_root(start: Path | None = None) -> Path:
     return start
 
 
-def capture_provenance(
-    cfg: dict[str, Any], manifest_path: Path | None, out_path: Path
-) -> dict[str, Any]:
-    """Record what is needed to repeat a run, and write it to `out_path` as JSON."""
+def git_state() -> dict[str, Any]:
+    """Return the commit, and whether some files were changed since. None without git."""
     root = find_project_root()
-    lockfile = root / "uv.lock"
     status = _git(root, "status", "--porcelain")
+    commit = _git(root, "rev-parse", "HEAD")
+    return {"commit": commit, "dirty": None if status is None else bool(status)}
+
+
+def capture_provenance(
+    cfg: dict[str, Any],
+    manifest_path: Path | None,
+    out_path: Path,
+    run: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record what is needed to repeat a run, and write it to `out_path` as JSON.
+
+    `run` holds the name and the labels of the run.
+    """
+    lockfile = find_project_root() / "uv.lock"
     config_text = json.dumps(cfg, sort_keys=True, default=str)
     manifest_sha256 = None
     if manifest_path is not None and manifest_path.is_file():
         manifest_sha256 = compute_sha256(manifest_path)
     record: dict[str, Any] = {
         "created_at": datetime.now(UTC).isoformat(),
-        "git": {
-            "commit": _git(root, "rev-parse", "HEAD"),
-            "dirty": None if status is None else bool(status),
-        },
+        "run": None if run is None else dict(run),
+        "git": git_state(),
         "uv_lock_sha256": compute_sha256(lockfile) if lockfile.is_file() else None,
         "manifest": {
             "path": None if manifest_path is None else manifest_path.as_posix(),

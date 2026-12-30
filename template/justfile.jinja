@@ -60,8 +60,12 @@ smoke: _env
     uv run python scripts/train.py hardware=cpu_smoke hydra.run.dir=runs/smoke/candidate
     uv run python scripts/evaluate.py --group-col group_id --baseline-preds runs/smoke/baseline/predictions_val.jsonl --candidate-preds runs/smoke/candidate/predictions_val.jsonl --out-report runs/smoke/report.md
 
+# Find renamed runs, and logbook pages that were filled in the wrong order
+layout: _env
+    uv run python scripts/check_layout.py
+
 # Everything that CI checks
-ci: check test smoke
+ci: check test smoke layout
 
 # Score a finished run on one split, such as the held-out test data
 predict *ARGS: _env
@@ -70,6 +74,10 @@ predict *ARGS: _env
 # Compare two runs, or two methods over several seeds, with a paired significance test
 evaluate *ARGS: _env
     uv run python scripts/evaluate.py {% raw %}{{ ARGS }}{% endraw %}
+
+# List the logbook, start a page with `new <label>`, or write runs into it with `add <label> <runs>`
+logbook *ARGS: _env
+    uv run python scripts/logbook.py {% raw %}{{ ARGS }}{% endraw %}
 {% if include_curator %}
 # Run the curation pipeline in its own environment
 curate *ARGS:

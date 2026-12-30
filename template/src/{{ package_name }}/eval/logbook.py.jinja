@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: {{ license }}
+"""The logbook: one page per experiment, from the question to the decision.
+
+A page is a Markdown file in reports/logbook/. The order of its sections is the rule:
+no runs before the question and the prediction, no result without runs, and no decision
+without a result. tests/test_logbook.py checks every page, so CI does too.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+
+from {{ package_name }}.utils.naming import (
+    LABEL,
+    RunName,
+    check_label,
+    data_version,
+    read_provenance,
+)
+
+PROMPTS = {
+    "Question": "what do you want to know? One question.",
+    "Prediction": "what do you expect, and which result would prove you wrong?",
+    "Runs": "",
+    "Result": "the numbers and every note from the report of `just evaluate`, and its file name.",
+    "Decision": "what do you do now, and why?",
+}
+TABLE = ("| Run | Group | Data | Validation |", "| --- | --- | --- | --- |")
+_FILE_NAME = re.compile(r"\d{8}_(?P<label>" + LABEL + r")\.md")
+_PROMPT = re.compile(r"^_To be written.*_$", re.MULTILINE)
+_HEADING = re.compile(rf"^## ({'|'.join(PROMPTS)})[ \t]*$", re.MULTILINE)
+_ROW = re.compile(r"^\| `([^`|]+)` \|", re.MULTILINE)
+
+
+class Page(BaseModel):
+    """What the author has written so far. An empty section is an empty string."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    question: str
+    prediction: str
+    runs: tuple[str, ...]
+    result: str
+    decision: str
+
+    @model_validator(mode="after")
+    def _is_filled_in_order(self) -> Self:
+        if self.runs and not (self.question and self.prediction):
+            raise ValueError("it has runs, but no question or no prediction")
+        if self.result and not self.runs:
+            raise ValueError("it has a result, but no runs: use `just logbook add`")
+        if self.decision and not self.result:
+            raise ValueError("it has a decision, but no result")
+        for run in self.runs:
+            RunName.parse(run)
+        if len(set(self.runs)) != len(self.runs):
+            raise ValueError("it lists a run twice")
+        return self
+
+    @property
+    def next_step(self) -> str:
+        """Say what is missing, or `done`."""
+        steps = {
+            "write the question": self.question,
+            "write the prediction": self.prediction,
+            "add runs": self.runs,
+            "write the result": self.result,
+            "write the decision": self.decision,
+        }
+        return next((step for step, content in steps.items() if not content), "done")
+
+
+def read_page(path: Path) -> Page:
+    """Read a page. Raise ValueError if a section is missing or was filled in too early."""
+    parts = _HEADING.split(path.read_text(encoding="utf-8"))
+    names, texts = parts[1::2], parts[2::2]
+    if names != list(PROMPTS):
+        raise ValueError(f"it needs these sections, once and in this order: {', '.join(PROMPTS)}")
+    sections = dict(zip(names, texts, strict=True))
+    written = {name.lower(): _PROMPT.sub("", text).strip() for name, text in sections.items()}
+    return Page.model_validate({**written, "runs": tuple(_ROW.findall(sections["Runs"]))})
+
+
+def find_page(folder: Path, label: str) -> Path | None:
+    """Return the page with this label. Its date is the day the experiment started."""
+    return next(iter(sorted(folder.glob(f"*_{check_label(label)}.md"))), None)
+
+
+def new_page(folder: Path, label: str, today: datetime) -> Path:
+    """Start a page with a prompt in every section."""
+    if (page := find_page(folder, label)) is not None:
+        raise FileExistsError(f"{page.as_posix()} already has this label. Choose another one")
+    lines = [f"# {label}", ""]
+    for name, prompt in PROMPTS.items():
+        lines += [f"## {name}", "", *([f"_To be written: {prompt}_"] if prompt else TABLE), ""]
+    path = folder / f"{today:%Y%m%d}_{label}.md"
+    folder.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+def add_runs(folder: Path, label: str, runs: Sequence[Path]) -> tuple[Path, int]:
+    """Write finished runs into a page. Return the page and how many runs were new to it."""
+    path = find_page(folder, label)
+    if path is None:
+        raise FileNotFoundError(f"no page has this label. Start one: just logbook new {label}")
+    page = read_page(path)
+    if not (page.question and page.prediction):
+        raise ValueError(f"write the question and the prediction in {path.as_posix()} first")
+    rows = [row for row in dict.fromkeys(map(_row, runs)) if _ROW.findall(row)[0] not in page.runs]
+    text = path.read_text(encoding="utf-8")
+    end = next(match.start() for match in _HEADING.finditer(text) if match[1] == "Result")
+    body = "\n".join([text[:end].rstrip(), *rows])
+    path.write_text(f"{body}\n\n{text[end:]}", encoding="utf-8", newline="\n")
+    read_page(path)
+    return path, len(rows)
+
+
+def check_logbook(folder: Path) -> list[str]:
+    """Describe every page with a wrong name or a section that was filled in too early."""
+    problems: list[str] = []
+    labels: dict[str, str] = {}
+    for path in sorted(folder.glob("*.md")):
+        match = _FILE_NAME.fullmatch(path.name)
+        if match is None:
+            problems.append(f"{path.as_posix()} needs a name like 20260131_fusion-mean.md")
+            continue
+        if (other := labels.setdefault(match["label"], path.name)) != path.name:
+            problems.append(f"{path.as_posix()} has the same label as {other}")
+        try:
+            read_page(path)
+        except ValueError as error:
+            problems.append(f"{path.as_posix()}: {explain(error)}")
+    return problems
+
+
+def explain(error: ValueError) -> str:
+    """Return the message of an error, without the technical part that Pydantic adds."""
+    if isinstance(error, ValidationError):
+        return "; ".join(e["msg"].removeprefix("Value error, ") for e in error.errors())
+    return str(error)
+
+
+def _row(run_dir: Path) -> str:
+    """Format one run. Its name holds the seed and the commit, so they get no columns."""
+    provenance = read_provenance(run_dir)
+    if provenance is None:
+        raise FileNotFoundError(f"{run_dir.as_posix()} is not the folder of a run")
+    labels = provenance.get("run")
+    if not labels:
+        raise ValueError(f"{run_dir.as_posix()} was made before runs had names. Train it again")
+    RunName.parse(labels["name"])
+    summary = run_dir / "summary.json"
+    if not summary.is_file():
+        raise ValueError(f"{run_dir.as_posix()} did not finish")
+    values = json.loads(summary.read_text(encoding="utf-8"))
+    scores = [
+        f"{name.removeprefix('val_')} {value:.4f}"
+        for name, value in values.items()
+        if name.startswith("val_") and isinstance(value, float)
+    ]
+    cells = (f"`{labels['name']}`", labels["group"], data_version(provenance), ", ".join(scores))
+    return f"| {' | '.join(cells)} |"

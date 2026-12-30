@@ -25,6 +25,7 @@ Run `just test-gpu` as well if you change the training loop and a GPU is availab
 {%- if include_edge_deploy %}
 | `deploy/` | Firmware notes and device benchmarks |
 {%- endif %}
+| `reports/logbook/` | One page per experiment, committed |
 | `data/manifests/` | Committed. All other data is ignored by git |
 
 ## Rules
@@ -38,6 +39,8 @@ Run `just test-gpu` as well if you change the training loop and a GPU is availab
 - **Groups:** every sample needs a `group_id`: the person, document, session or video it comes from. If samples really are independent, use the `sample_id`. Never invent a group to get past an error.
 - **Configuration:** a new option needs a field in `RunConfig` in `contracts.py`. Unknown keys are errors.
 - **Data licenses:** a new dataset needs an entry in `data/manifests/licenses.yaml`. Copy the clause from the real license.
+- **Runs:** the code names every run. Add your own words with `name=<label>`. Never set `hydra.run.dir` or `hydra.sweep.dir`, and never rename or move a folder in `runs/`.
+- **Logbook:** start a page with `just logbook new <label>` before the first run of an experiment. Do not invent a question, a prediction or a decision for its author: ask.
 - **Checks:** fix the code when a check fails. Do not loosen a test or add an ignore without asking.
 - **Determinism:** seed through `seed_everything`, and pass a `torch.Generator` to any new random operation.
 - **Missing modalities:** every encoder takes a mask and returns zeros where it is False. Test new encoders with a modality fully masked.
@@ -51,6 +54,6 @@ Run `just test-gpu` as well if you change the training loop and a GPU is availab
 
 1. `specs/` holds intent, specification and plan before the work starts.
 2. `handoff/` holds short notes between sessions. Delete them when they are done.
-3. `reports/` holds results, and `docs/adr/` holds decisions that should last.
+3. `reports/logbook/` holds each experiment from question to decision, `reports/eval/` holds the numbers, and `docs/adr/` holds decisions that should last.
 
 Do not create `TASK-*.md` files in the repository root.

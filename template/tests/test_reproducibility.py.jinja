@@ -131,6 +131,7 @@ def test_provenance_works_outside_a_repository(
     record = capture_provenance({"lr": 0.1, "out": Path("x")}, manifest, out)
     assert json.loads(out.read_text()) == record
     assert record["git"] == {"commit": None, "dirty": None}
+    assert record["run"] is None
     assert record["manifest"]["sha256"] == compute_sha256(manifest)
     assert record["uv_lock_sha256"] == compute_sha256(tmp_path / "uv.lock")
     assert record["environment"]["cublas_workspace_config"] == ":4096:8"

@@ -40,6 +40,7 @@ from {{ package_name }}.utils.checkpoint import (
     save_checkpoint,
 )
 from {{ package_name }}.utils.hashing import compute_sha256
+from {{ package_name }}.utils.naming import label_run
 from {{ package_name }}.utils.reproducibility import (
     capture_provenance,
     seed_everything,
@@ -184,22 +185,25 @@ def predict(
     return records
 
 
-def run_experiment(cfg: RunConfig, run_dir: Path) -> dict[str, Any]:
+def run_experiment(cfg: RunConfig, run_dir: Path, *, overwrite: bool = False) -> dict[str, Any]:
     """Train and evaluate one configuration, and write every artifact to `run_dir`."""
+    if (run_dir / "provenance.json").exists() and not overwrite:
+        raise FileExistsError(f"{run_dir} already holds a run. Start a new one instead")
     data, hardware = cfg.data, cfg.hardware
     device = resolve_device(hardware.device, hardware.amp)
     seed_everything(cfg.seed, cfg.determinism)
 
     config = cfg.model_dump(mode="json")
     manifest_path = Path(data.manifest) if data.manifest else None
-    provenance = capture_provenance(config, manifest_path, run_dir / "provenance.json")
+    labels = label_run(run_dir.name, config).model_dump(mode="json")
+    provenance = capture_provenance(config, manifest_path, run_dir / "provenance.json", labels)
     dims: dict[str, int] = dict(data.modality_dims)
     registry = Path(cfg.storage.manifest_dir) / "licenses.yaml"
     train_set = build_dataset(data, "train", registry)
     val_set = build_dataset(data, "val", registry)
     model = build_model(cfg)
     resume = Path(cfg.resume) if cfg.resume else None
-    callbacks = build_callbacks(cfg.tracking, run_dir, config)
+    callbacks = build_callbacks(cfg.tracking, run_dir, provenance)
 
     train_loader = build_loader(
         train_set,

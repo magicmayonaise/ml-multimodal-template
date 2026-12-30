@@ -26,6 +26,8 @@ from pydantic import (
 )
 from torch import Tensor
 
+from {{ package_name }}.utils.naming import Label
+
 SPLITS = ("train", "val", "test")
 Split = Literal["train", "val", "test"]
 Determinism = Literal["strict", "warn", "off"]
@@ -112,6 +114,7 @@ class StorageSettings(_Contract):
 class RunConfig(_Contract):
     """Everything `scripts/train.py` accepts."""
 
+    name: Label | None = None  # part of the run's name; the default is the experiment
     seed: NonNegativeInt
     determinism: Determinism
     resume: str | None = None

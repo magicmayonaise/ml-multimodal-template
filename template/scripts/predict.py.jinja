@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: {{ license }}
 """Score a finished run on one split, such as the held-out test data.
 
-python scripts/predict.py --run runs/<date>/<time> --split test
+python scripts/predict.py --run runs/<run> --split test
 
 The configuration comes from the run's provenance.json. Look at the test split once, after
 every choice is made. A second look has to be asked for with --overwrite.

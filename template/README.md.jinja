@@ -33,6 +33,8 @@ New here, or something went wrong? [docs/workflow.md](docs/workflow.md) shows wh
 | `just smoke` | Train the trivial baseline and the model for two steps, then compare them |
 | `just predict ...` | Score a finished run on another split, such as `test` |
 | `just evaluate ...` | Compare two runs, or two methods over several seeds |
+| `just logbook ...` | List the experiments, start a page with `new`, or write runs into it with `add` |
+| `just layout` | Find renamed runs, and logbook pages that skip a step |
 {%- if include_curator %}
 | `just curate` | Build shards and a manifest in `curation/` |
 | `just test-curation` | Test the curation pipeline |
@@ -44,7 +46,7 @@ Choose a hardware profile. There is no default, so a run never lands on the wron
 
 ```bash
 uv run python scripts/train.py hardware=mps experiment=exp_001_baseline
-uv run python scripts/train.py hardware=cuda_8gb model.fusion=mean train.max_steps=500
+uv run python scripts/train.py hardware=cuda_8gb name=fusion-mean model.fusion=mean train.max_steps=500
 ```
 
 | Profile | Use it for |
@@ -54,27 +56,27 @@ uv run python scripts/train.py hardware=cuda_8gb model.fusion=mean train.max_ste
 | `cuda_8gb` | NVIDIA GPU with 8 GB: fp16 and gradient accumulation |
 | `cloud_gpu` | A100 or H100: bf16 and large batches |
 
-Each run writes a folder in `runs/<date>/<time>/`:
+Each run writes a folder in `runs/`. The code builds its name, such as `20260131-140509_fusion-mean_local_s42_1a2b3c4`: start in UTC, your label, platform, seed and commit. [docs/workflow.md](docs/workflow.md#names-labels-and-the-logbook) explains it.
 
-- `provenance.json`: git commit, config, lockfile and data hashes, and hardware
-- `metrics.jsonl` and `summary.md`: training log and results
+- `provenance.json`: name and labels, git commit, config, lockfile and data hashes, and hardware
+- `metrics.jsonl`, `summary.md` and `summary.json`: training log and results
 - `predictions_val.jsonl`: predictions and scores per validation sample, with its group
 - `model.pt`: weights
 - `checkpoint.pt`: everything needed to continue the run
 
-Continue a run, or train it for longer, with the same settings plus `resume=runs/<date>/<time>/checkpoint.pt`.
+Continue a run, or train it for longer, with the same settings plus `resume=runs/<run>/checkpoint.pt`.
 {% if experiment_tracker == 'wandb' %}
-Weights & Biases logs offline into the same folder and needs no account. Upload a run with `uv run wandb sync <folder>`, or log live with `tracking.mode=online`.
+Weights & Biases logs offline into the same folder and needs no account. The run has the same name there, and its group holds every seed of the experiment. Upload a run with `uv run wandb sync <folder>`, or log live with `tracking.mode=online`.
 {% elif experiment_tracker == 'mlflow' %}
-MLflow logs into `mlflow.db` in the same folder. Set `MLFLOW_TRACKING_URI` to use a server.
+MLflow logs into `mlflow.db` in the same folder. The run has the same name there, and its group, job type and labels are tags. Set `MLFLOW_TRACKING_URI` to use a server.
 {% endif %}
 ## Compare two runs
 
 ```bash
-just evaluate --group-col group_id --baseline-preds runs/A/predictions_val.jsonl --candidate-preds runs/B/predictions_val.jsonl
+just evaluate --group-col group_id --baseline-preds runs/*_exp000-trivial_*/predictions_val.jsonl --candidate-preds runs/*_exp001-baseline_*/predictions_val.jsonl
 ```
 
-This writes a Markdown report and a JSON file to `reports/eval/`.
+This writes a Markdown report and a JSON file to `reports/eval/`. They hold the numbers and where they come from. The question, the result and the decision go to a page in `reports/logbook/`.
 
 - `--group-col` names the independent unit. Samples from one person, document or video are not independent, and ignoring that makes noise look significant. Use `--independent-samples` only if no two samples share a source.
 - The test needs at least 6 groups. The report adds a note below 30 groups, and when the differences are skewed.
@@ -85,7 +87,7 @@ Compare every model with the trivial baseline first: `experiment=exp_000_trivial
 To claim that a method is better, compare at least 5 seeds. Pass one file per seed on each side, and the report adds a table on how much the difference varies between seeds. Score the held-out test data once, at the very end:
 
 ```bash
-just predict --run runs/<date>/<time> --split test
+just predict --run runs/<run> --split test
 ```
 
 [docs/workflow.md](docs/workflow.md) shows both from start to finish.
@@ -108,8 +110,8 @@ For another task, such as regression, text generation or reinforcement learning,
 | Keep | Replace |
 | --- | --- |
 | Setup, checks, CI and `justfile` | `data/datasets.py`, `data/collators.py`, `data/transforms.py` |
-| `eval/significance.py` and `scripts/evaluate.py` | `models/` |
-| `utils/`: seeding, provenance, checkpoints | `training/losses.py`, and `train`, `predict` and `run_experiment` in `training/loop.py` |
+| `eval/significance.py`, `eval/logbook.py` and `scripts/evaluate.py` | `models/` |
+| `utils/`: names, seeding, provenance, checkpoints | `training/losses.py`, and `train`, `predict` and `run_experiment` in `training/loop.py` |
 | `data/manifests.py`, license and leakage checks | `DataSettings`, `ModelSettings` and `MultimodalBatchSpec` in `contracts.py` |
 | `tests/test_significance.py`, `tests/test_architecture.py` | The other tests that build the example model |
 

@@ -163,6 +163,14 @@ def test_workflow_guide_matches_the_project(tmp_path: Path, answers: dict[str, b
     choices = re.findall(r"\b(hardware|experiment|data|model|storage)=(\w+)", guide)
     assert not [c for c in choices if not (project / "configs" / c[0] / f"{c[1]}.yaml").is_file()]
 
+    # A pattern that finds runs has to use a label that some command in the guide creates.
+    experiments = [p.stem for p in (project / "configs" / "experiment").glob("*.yaml")]
+    labels = {re.sub(r"^exp_(\d+)_", r"exp\1-", name).replace("_", "-") for name in experiments}
+    labels |= set(re.findall(r"\bname=([a-z0-9-]+)", guide))
+    searched = set(re.findall(r"runs/\*_([^_]+)_\*", guide))
+    assert searched
+    assert searched <= labels
+
     headings = {
         re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-")
         for h in re.findall(r"^#+ (.+)", guide, re.M)
@@ -171,6 +179,15 @@ def test_workflow_guide_matches_the_project(tmp_path: Path, answers: dict[str, b
     assert links <= headings
     scenarios = re.findall(r"^### (.+)", guide, re.M)
     assert all(f"[{title}](#" in guide for title in scenarios)
+
+
+def test_no_document_types_a_run_folder(tmp_path: Path) -> None:
+    """Training refuses hydra.run and hydra.sweep, so no guide may tell anyone to use them."""
+    project = render(tmp_path / "p", **FULL)
+    old = re.compile(r"hydra\.(run|sweep)\.\w+=|runs/<date>|runs/sweeps|runs/multirun")
+    documents = [path for path in text_files(project) if path.suffix == ".md"]
+    assert len(documents) > 10
+    assert not [path.name for path in documents if old.search(path.read_text(encoding="utf-8"))]
 
 
 def test_awkward_text_is_escaped(tmp_path: Path) -> None:
@@ -312,6 +329,11 @@ def check_torch_build(project: Path) -> None:
         assert "+cpu" in version
 
 
+def platform_name() -> str:
+    """Return what generated projects call this machine in the name of a run."""
+    return os.environ.get("RUN_PLATFORM") or ("ci" if os.environ.get("CI") else "local")
+
+
 def newest_run(project: Path) -> Path:
     return max((project / "runs").rglob("provenance.json"), key=os.path.getmtime).parent
 
@@ -357,26 +379,52 @@ def test_minimal_project_works(tmp_path: Path) -> None:
     message = run(project, "uv", "run", "--no-sync", "python", "scripts/train.py", ok=False)
     assert "hardware" in message and "cpu_smoke" in message
 
-    # Two methods over several seeds, on data that no choice was based on.
-    for name, choice in (("a", "exp_000_trivial"), ("b", "exp_001_baseline")):
-        sweep = ("-m", "seed=1,2,3,4,5", f"hydra.sweep.dir=runs/sweeps/{name}")
-        train(project, *sweep, "hardware=cpu_smoke", f"experiment={choice}")
-        for folder in sorted((project / "runs" / "sweeps" / name).glob("*/")):
+    # Two methods over several seeds, on data that no choice was based on. The prediction
+    # comes first, and it is committed, so that no run is marked as dirty.
+    run(project, "just", "logbook", "new", "trivial-vs-mean")
+    (page,) = (project / "reports" / "logbook").glob("*_trivial-vs-mean.md")
+    text = page.read_text(encoding="utf-8")
+    for name in ("Question", "Prediction"):
+        text = text.replace(f"## {name}\n", f"## {name}\n\nThe model wins.\n")
+    page.write_text(text, encoding="utf-8")
+    run(project, "git", "add", "--all")
+    run(project, "git", "commit", "--quiet", "--no-verify", "--message", "Predict the result")
+
+    # One label is given, and the other comes from the experiment.
+    methods = {
+        "exp000-trivial": ("experiment=exp_000_trivial",),
+        "fusion-mean": ("experiment=exp_001_baseline", "name=fusion-mean"),
+    }
+    for label, choice in methods.items():
+        train(project, "-m", "seed=1,2,3,4,5", "hardware=cpu_smoke", *choice)
+        folders = sorted((project / "runs").glob(f"*_{label}_*/"))
+        ends = [re.sub(r"^[\d-]+_", "", folder.name) for folder in folders]
+        commit = run(project, "git", "rev-parse", "HEAD")[:7]
+        assert sorted(ends) == [
+            f"{label}_{platform_name()}_s{seed}_{commit}_j{seed - 1}" for seed in range(1, 6)
+        ]
+        for folder in folders:
             run_dir = folder.relative_to(project).as_posix()
             run(project, "just", "predict", "--run", run_dir, "--split", "test")
-    files = {
-        name: [
-            path.as_posix() for path in project.glob(f"runs/sweeps/{name}/*/predictions_test.jsonl")
-        ]
-        for name in ("a", "b")
-    }
+    trivial, mean = (f"runs/*_{label}_*" for label in methods)
     report = run(
         project,
-        *("just", "evaluate", "--group-col", "group_id", "--out-report", "runs/sweeps/report.md"),
-        *("--baseline-preds", *files["a"], "--candidate-preds", *files["b"]),
+        *("just", "evaluate", "--group-col", "group_id"),
+        *("--baseline-preds", f"{trivial}/predictions_test.jsonl"),
+        *("--candidate-preds", f"{mean}/predictions_test.jsonl"),
     )
     assert "Samples: 64, in 16 independent groups" in report
     assert "Seeds: 1, 2, 3, 4, 5" in report
+    assert "uncommitted code" not in report
+    assert "- Candidate: `fusion-mean-" in report
+    (saved,) = (project / "reports" / "eval").glob("*_exp000-trivial-vs-fusion-mean.md")
+    saved.unlink()
+    saved.with_suffix(".json").unlink()
+    assert "Added 10 run(s)" in run(
+        project, "just", "logbook", "add", "trivial-vs-mean", trivial, mean
+    )
+    assert "next: write the result" in run(project, "just", "logbook")
+    run(project, "just", "layout")
 
     for name, shift in (("a", 0.0), ("b", 0.2)):
         rows = [

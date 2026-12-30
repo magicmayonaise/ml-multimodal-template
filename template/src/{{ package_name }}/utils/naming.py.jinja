@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: {{ license }}
+"""One name and one set of labels for every run.
+
+The run folder, the experiment tracker, the logbook and the comparison reports all use
+this name, so a number can always be traced back to its run:
+
+    20260131-140509_fusion-mean_local_s42_1a2b3c4
+    start in UTC    label       platform seed commit
+
+`-dirty` after the commit marks uncommitted code, and `_j3` marks job 3 of a sweep.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any, Self
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, TypeAdapter
+
+MAX_LABEL = 40
+LABEL = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+SCRATCH = "smoke"  # runs/smoke/ is overwritten by every `just smoke`
+# Options that do not change what is compared. Runs that share all others form a group.
+NOT_SETTINGS = frozenset({"name", "seed", "resume", "tracking"})
+
+COMMIT = r"[0-9a-f]{7}|nogit"
+EXAMPLE = "20260131-140509_fusion-mean_local_s42_1a2b3c4"
+
+Label = Annotated[str, Field(pattern=f"^{LABEL}$", max_length=MAX_LABEL)]
+Platform = Annotated[str, Field(pattern=r"^[a-z0-9]+$", max_length=20)]
+Commit = Annotated[str, Field(pattern=f"^(?:{COMMIT})$")]
+
+_TIME = "%Y%m%d-%H%M%S"
+_RUN_NAME = re.compile(
+    r"(?P<started_at>\d{8}-\d{6})"
+    rf"_(?P<label>{LABEL})_(?P<platform>[a-z0-9]+)_s(?P<seed>\d+)"
+    rf"_(?P<commit>{COMMIT})(?P<dirty>-dirty)?(?:_j(?P<job>\d+))?"
+)
+_OLD_FOLDER = re.compile(r"\d{4}-\d{2}-\d{2}|multirun")
+
+
+class _Record(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class RunName(_Record):
+    """The parts of a run's name. `str()` builds the name and `parse` reads it back."""
+
+    started_at: AwareDatetime
+    label: Label
+    platform: Platform
+    seed: NonNegativeInt
+    commit: Commit
+    dirty: bool = False
+    job: NonNegativeInt | None = None
+
+    def __str__(self) -> str:
+        time = self.started_at.astimezone(UTC).strftime(_TIME)
+        dirty = "-dirty" if self.dirty else ""
+        job = "" if self.job is None else f"_j{self.job}"
+        return f"{time}_{self.label}_{self.platform}_s{self.seed}_{self.commit}{dirty}{job}"
+
+    @classmethod
+    def parse(cls, text: str) -> Self:
+        match = _RUN_NAME.fullmatch(text)
+        if match is None:
+            raise ValueError(f"{text!r} is not a run name such as {EXAMPLE}")
+        parts: dict[str, Any] = match.groupdict()
+        parts["started_at"] = datetime.strptime(parts["started_at"], _TIME).replace(tzinfo=UTC)
+        parts["dirty"] = parts["dirty"] is not None
+        return cls.model_validate(parts)
+
+
+class RunLabels(_Record):
+    """How a run is sorted. Stored in provenance.json and sent to the tracker."""
+
+    name: str
+    label: Label
+    group: str  # the same for every seed of one experiment
+    job_type: str
+    tags: tuple[str, ...]
+
+
+def check_label(text: str) -> str:
+    """Return the label, or raise with a suggestion."""
+    if not re.fullmatch(LABEL, text) or len(text) > MAX_LABEL:
+        hint = f", such as {fixed!r}" if (fixed := _slug(text)) else ""
+        raise ValueError(
+            f"{text!r} cannot be a label. Use at most {MAX_LABEL} lowercase letters and digits, "
+            f"with single hyphens between words{hint}"
+        )
+    return text
+
+
+def choose_label(name: str | None, experiment: str | None) -> str:
+    """Use the `name` option, or else the experiment: exp_001_baseline is exp001-baseline."""
+    if name is not None:
+        if not isinstance(name, str):  # Hydra reads name=2026 as a number
+            raise ValueError(f"{name!r} cannot be a label: start it with a word")
+        return check_label(name)
+    if experiment is None or experiment == "null":
+        return "adhoc"
+    return _slug(re.sub(r"^([a-z]+)_(\d+)", r"\1\2", experiment)) or "adhoc"
+
+
+def detect_platform(env: Mapping[str, str] | None = None) -> str:
+    """Say where the run happens. Set RUN_PLATFORM for a machine this does not know."""
+    env = os.environ if env is None else env
+    if name := env.get("RUN_PLATFORM"):
+        return TypeAdapter(Platform).validate_python(name)
+    known = {"KAGGLE_KERNEL_RUN_TYPE": "kaggle", "COLAB_RELEASE_TAG": "colab", "CI": "ci"}
+    return next((name for key, name in known.items() if env.get(key)), "local")
+
+
+def settings_of(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the options that make two runs comparable: everything but seed and bookkeeping."""
+    return {key: value for key, value in config.items() if key not in NOT_SETTINGS}
+
+
+def label_run(folder: str, config: Mapping[str, Any]) -> RunLabels:
+    """Create the labels of a run from its folder name and its validated configuration."""
+    try:
+        name = RunName.parse(folder)
+    except ValueError:
+        name = None  # a scratch folder, such as the ones of `just smoke`
+    label = name.label if name else "scratch"
+    text = json.dumps(settings_of(config), sort_keys=True, default=str)
+    tags = [name.platform if name else detect_platform(), f"data:{data_name(config)}"]
+    if name and name.dirty:
+        tags.append("dirty")
+    return RunLabels(
+        name=folder,
+        label=label,
+        group=f"{label}-{hashlib.sha256(text.encode()).hexdigest()[:6]}",
+        job_type="resume" if config.get("resume") else "train",
+        tags=tuple(tag[:64] for tag in tags),  # the limit of Weights & Biases
+    )
+
+
+def data_name(config: Mapping[str, Any]) -> str:
+    """Name a dataset by its manifest, or by its kind if it has none."""
+    data = config.get("data") or {}
+    return Path(data["manifest"]).stem if data.get("manifest") else str(data.get("kind", "unknown"))
+
+
+def data_version(provenance: Mapping[str, Any]) -> str:
+    """Name the dataset of a run, with the start of its manifest's checksum."""
+    checksum = (provenance.get("manifest") or {}).get("sha256")
+    return data_name(provenance["config"]) + (f"@{checksum[:7]}" if checksum else "")
+
+
+def code_version(provenance: Mapping[str, Any]) -> str:
+    """Return the short commit of a run, and say if some of its code was not committed."""
+    git = provenance.get("git") or {}
+    commit = git["commit"][:7] if git.get("commit") else "no commit"
+    return f"{commit}, uncommitted changes" if git.get("dirty") else commit
+
+
+def read_provenance(run_dir: Path) -> dict[str, Any] | None:
+    """Return the provenance.json of a run, or None if the folder has none."""
+    path = run_dir / "provenance.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def recorded_name(run_dir: Path) -> str | None:
+    """Return the name a run was given at its start. Runs from older projects have none."""
+    return ((read_provenance(run_dir) or {}).get("run") or {}).get("name")
+
+
+def check_runs(runs: Path) -> list[str]:
+    """Describe every folder in `runs/` that was renamed, moved, copied or made by hand.
+
+    Runs from before names were enforced stay as they are: they recorded no name.
+    """
+    problems: list[str] = []
+    for folder in sorted(path for path in runs.glob("*") if path.is_dir()):
+        if folder.name == SCRATCH:
+            continue
+        inside = [path.parent for path in sorted(folder.rglob("provenance.json"))]
+        for run in inside:
+            name = recorded_name(run)
+            if name is not None and run != runs / name:
+                here, there = run.as_posix(), (runs / name).as_posix()
+                problems.append(f"{here} was made as {there}: move it back, or delete the copy")
+        known = _RUN_NAME.fullmatch(folder.name) or _OLD_FOLDER.fullmatch(folder.name)
+        if not inside and not known:
+            problems.append(f"{folder.as_posix()} is not a run: keep other files elsewhere")
+    return problems
+
+
+def expand_paths(paths: Iterable[Path]) -> list[Path]:
+    """Expand `*`, which PowerShell and quotes leave to us. Every pattern has to match."""
+    found: list[Path] = []
+    for path in paths:
+        root = Path(path.anchor)
+        matches = [path] if path.exists() else sorted(root.glob(str(path.relative_to(root))))
+        if not matches:
+            raise FileNotFoundError(f"nothing matches {path}")
+        found += matches
+    return found
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower())[:MAX_LABEL].strip("-")

@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: {{ license }}
+"""One name for every run, built by the code, and labels that sort the runs."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+{% if experiment_tracker == 'mlflow' -%}
+import mlflow
+{% endif -%}
+import pytest
+from conftest import CONFIGS, load_config
+from hypothesis import given
+from hypothesis import strategies as st
+
+from {{ package_name }}.training.callbacks import build_callbacks
+from {{ package_name }}.training.loop import run_experiment
+from {{ package_name }}.utils.naming import (
+    EXAMPLE,
+    LABEL,
+    MAX_LABEL,
+    RunName,
+    check_label,
+    check_runs,
+    choose_label,
+    detect_platform,
+    label_run,
+)
+
+pytestmark = pytest.mark.unit
+TRAIN = Path(__file__).resolve().parents[1] / "scripts" / "train.py"
+
+run_names = st.builds(
+    RunName,
+    started_at=st.datetimes(
+        min_value=datetime(2000, 1, 1), max_value=datetime(2099, 1, 1), timezones=st.just(UTC)
+    ).map(lambda time: time.replace(microsecond=0)),
+    label=st.from_regex(LABEL, fullmatch=True).filter(lambda text: len(text) <= MAX_LABEL),
+    platform=st.sampled_from(["local", "kaggle", "colab", "ci"]),
+    seed=st.integers(0, 2**32),
+    commit=st.from_regex(r"[0-9a-f]{7}", fullmatch=True) | st.just("nogit"),
+    dirty=st.booleans(),
+    job=st.none() | st.integers(0, 999),
+)
+
+
+@given(run_names)
+def test_a_name_can_be_read_back(name: RunName) -> None:
+    assert RunName.parse(str(name)) == name
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "fusion-mean",
+        EXAMPLE.replace("fusion-mean", "Fusion_Mean"),
+        EXAMPLE.replace("_s42", ""),
+        EXAMPLE.replace("20260131", "20261331"),
+        EXAMPLE + "-best",
+        EXAMPLE + "\n",
+    ],
+)
+def test_other_names_are_refused(text: str) -> None:
+    with pytest.raises(ValueError):
+        RunName.parse(text)
+
+
+def test_labels() -> None:
+    assert choose_label(None, "exp_001_baseline") == "exp001-baseline"
+    assert choose_label(None, "ablations/No_Text") == "ablations-no-text"
+    assert choose_label("fusion-mean", "exp_001_baseline") == "fusion-mean"
+    assert choose_label(None, None) == "adhoc"
+    for bad in ("Fusion Mean", "fusion_mean", "-mean", "a" * (MAX_LABEL + 1), ""):
+        with pytest.raises(ValueError, match="cannot be a label"):
+            check_label(bad)
+    with pytest.raises(ValueError, match="'fusion-mean'"):  # it suggests a name that fits
+        check_label("Fusion Mean")
+
+
+def test_platforms() -> None:
+    assert detect_platform({}) == "local"
+    assert detect_platform({"KAGGLE_KERNEL_RUN_TYPE": "Batch"}) == "kaggle"
+    assert detect_platform({"RUN_PLATFORM": "cluster2", "CI": "true"}) == "cluster2"
+    with pytest.raises(ValueError):
+        detect_platform({"RUN_PLATFORM": "my cluster"})
+
+
+def labels_of(*overrides: str, folder: str = EXAMPLE) -> Any:
+    config = load_config("hardware=cpu_smoke", *overrides)
+    return label_run(folder, config.model_dump(mode="json"))
+
+
+def test_the_seeds_of_one_experiment_share_a_group() -> None:
+    first = labels_of("seed=1")
+    assert labels_of("seed=2", "name=other", "tracking.enabled=true").group == first.group
+    assert labels_of("seed=1", "train.learning_rate=0.5").group != first.group
+    assert first.group.startswith("fusion-mean-")
+    assert first.job_type == "train"
+    assert first.tags == ("local", "data:synthetic")
+    assert labels_of("resume=runs/a/checkpoint.pt").job_type == "resume"
+    assert "dirty" in labels_of(folder=EXAMPLE + "-dirty").tags
+    assert "data:multimodal_v1" in labels_of("data=multimodal_v1").tags
+
+
+def test_a_finished_run_is_never_overwritten(tmp_path: Path) -> None:
+    config = load_config("hardware=cpu_smoke")
+    run_experiment(config, tmp_path / EXAMPLE)
+    provenance = json.loads((tmp_path / EXAMPLE / "provenance.json").read_text(encoding="utf-8"))
+    assert provenance["run"]["name"] == EXAMPLE
+    with pytest.raises(FileExistsError, match="already holds a run"):
+        run_experiment(config, tmp_path / EXAMPLE)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["hydra.run.dir=runs/best"], "gets its name from the code"),
+        (["++hydra.run.dir=runs/best"], "gets its name from the code"),
+        (["-m", "seed=1,2", "hydra.sweep.dir=runs/best"], "gets its name from the code"),
+        (["hydra.run.dir=runs/smoke/a", "hardware=mps"], "gets its name from the code"),
+        (["name=Fusion_Mean", "hardware=cpu_smoke"], "cannot be a label"),
+        (["name=2026", "hardware=cpu_smoke"], "cannot be a label"),
+    ],
+)
+def test_typed_names_that_do_not_fit_are_refused(
+    tmp_path: Path, arguments: list[str], message: str
+) -> None:
+    done = subprocess.run(
+        [sys.executable, str(TRAIN), *arguments],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert done.returncode != 0
+    assert message in done.stderr
+    assert not (tmp_path / "runs").exists()  # refused before anything was written
+
+
+def test_no_config_file_changes_the_run_folder() -> None:
+    files = [path for path in CONFIGS.rglob("*.yaml") if path != CONFIGS / "train.yaml"]
+    assert files
+    assert not [path.name for path in files if "hydra:" in path.read_text(encoding="utf-8")]
+
+
+def write_run(folder: Path, name: str | None) -> None:
+    folder.mkdir(parents=True)
+    record = {"run": {"name": name}} if name else {}
+    (folder / "provenance.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_renamed_runs_are_found(tmp_path: Path) -> None:
+    write_run(tmp_path / EXAMPLE, EXAMPLE)
+    # Runs from older projects recorded no name, whatever their folder is called.
+    write_run(tmp_path / "2026-01-31" / "14-05-09", None)
+    write_run(tmp_path / "multirun" / "2026-01-31" / "14-05-09" / "0", None)
+    write_run(tmp_path / "sweeps" / "mean" / "0", None)
+    write_run(tmp_path / "smoke" / "baseline", "baseline")
+    (tmp_path / "2026-02-01" / "08-00-00").mkdir(parents=True)  # stopped before it began
+    assert check_runs(tmp_path) == []
+
+    write_run(tmp_path / "best", EXAMPLE)
+    write_run(tmp_path / "keep" / EXAMPLE, EXAMPLE)
+    (tmp_path / "plots").mkdir()
+    best, keep, plots = check_runs(tmp_path)
+    assert "best was made as" in best and EXAMPLE in best
+    assert "keep/" in keep
+    assert "plots is not a run" in plots
+
+
+{% if experiment_tracker != 'local' -%}
+def test_the_tracker_gets_the_name_and_the_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    {%- if experiment_tracker == 'wandb' %}
+    monkeypatch.setenv("WANDB_NAME", "from-the-environment")  # must not win
+    {%- else %}
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    {%- endif %}
+    config = load_config("hardware=cpu_smoke", "tracking.enabled=true")
+    labels = label_run(EXAMPLE, config.model_dump(mode="json"))
+    provenance = {"run": labels.model_dump(mode="json"), "config": config.model_dump(mode="json")}
+    _, logger = build_callbacks(config.tracking, tmp_path, {**provenance, "git": {"commit": "1a"}})
+    {%- if experiment_tracker == 'wandb' %}
+    run = logger.run
+    assert (run.name, run.group, run.job_type) == (EXAMPLE, labels.group, "train")
+    assert set(run.tags) == set(labels.tags)
+    assert run.config["seed"] == 42
+    assert run.config["provenance"]["git"]["commit"] == "1a"
+    logger.on_end({"val_accuracy": 0.5})
+    {%- else %}
+    logger.on_end({"val_accuracy": 0.5})
+    run = mlflow.last_active_run()
+    assert run is not None
+    assert run.info.run_name == EXAMPLE
+    assert run.data.tags["group"] == labels.group
+    assert run.data.tags["job_type"] == "train"
+    assert run.data.tags["tags"] == ", ".join(labels.tags)
+    {%- endif %}
+
+
+{% endif -%}
+def test_the_local_log_is_always_written(tmp_path: Path) -> None:
+    config = load_config("hardware=cpu_smoke")
+    (logger,) = build_callbacks(config.tracking, tmp_path, {})
+    logger.on_end({"val_accuracy": 0.5, "note": None})
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert summary == {"val_accuracy": 0.5, "note": None}
