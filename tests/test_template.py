@@ -190,6 +190,21 @@ def test_no_document_types_a_run_folder(tmp_path: Path) -> None:
     assert not [path.name for path in documents if old.search(path.read_text(encoding="utf-8"))]
 
 
+def test_no_document_shows_a_run_that_training_refuses(tmp_path: Path) -> None:
+    """Every command names a page that the same document starts, or is a two-step trial."""
+    project = render(tmp_path / "p", **FULL)
+    commands = 0
+    for name in ("README.md", "docs/workflow.md"):
+        text = (project / name).read_text(encoding="utf-8").replace("\\\n", " ")
+        started = set(re.findall(r"just logbook new ([a-z0-9-]+)", text))
+        for command in re.findall(r"^uv run python scripts/train\.py .+$", text, re.M):
+            commands += 1
+            pages = re.findall(r" page=([a-z0-9-]+)", command)
+            assert pages or "hardware=cpu_smoke" in command, command
+            assert started.issuperset(pages), command
+    assert commands > 5
+
+
 def test_awkward_text_is_escaped(tmp_path: Path) -> None:
     text = 'Say "hi" & 5 < 6 \\ naïve \U0001f600'
     project = render(tmp_path / "p", description=text, author_name="Zoë O'Neil")
@@ -338,6 +353,17 @@ def newest_run(project: Path) -> Path:
     return max((project / "runs").rglob("provenance.json"), key=os.path.getmtime).parent
 
 
+def start_page(project: Path, label: str) -> Path:
+    """Start a logbook page and write its question and prediction."""
+    run(project, "just", "logbook", "new", label)
+    (page,) = (project / "reports" / "logbook").glob(f"*_{label}.md")
+    text = page.read_text(encoding="utf-8")
+    for name in ("Question", "Prediction"):
+        text = text.replace(f"## {name}\n", f"## {name}\n\nThe model wins.\n")
+    page.write_text(text, encoding="utf-8")
+    return page
+
+
 @pytest.mark.e2e
 def test_minimal_project_works(tmp_path: Path) -> None:
     project = render(tmp_path / "p", **MINIMAL)
@@ -370,10 +396,19 @@ def test_minimal_project_works(tmp_path: Path) -> None:
     assert list(newest.glob("wandb/offline-run-*"))
 
     # An interrupted run continues from its checkpoint.
+    # It trains for longer than a trial, so it needs a page with a committed prediction.
     resume = f"resume={(newest / 'checkpoint.pt').relative_to(project).as_posix()}"
     profile = ("hardware=mps", "hardware.device=cpu", "hardware.batch_size=8")
-    output = train(project, *profile, "train.max_steps=4", "tracking.enabled=false", resume)
-    assert "steps: 4" in output
+    longer = (*profile, "train.max_steps=4", "tracking.enabled=false", resume)
+    refused = ("uv", "run", "--no-sync", "python", "scripts/train.py", *longer)
+    before = sorted((project / "runs").iterdir())
+    assert "needs a logbook page" in run(project, *refused, ok=False)
+    start_page(project, "longer")
+    assert "commit the question" in run(project, *refused, "page=longer", ok=False)
+    assert sorted((project / "runs").iterdir()) == before
+    run(project, "git", "add", "--all")
+    run(project, "git", "commit", "--quiet", "--no-verify", "--message", "Predict the result")
+    assert "steps: 4" in train(project, *longer, "page=longer")
 
     # A forgotten hardware profile is an error, not a silent two-step run.
     message = run(project, "uv", "run", "--no-sync", "python", "scripts/train.py", ok=False)
@@ -381,12 +416,7 @@ def test_minimal_project_works(tmp_path: Path) -> None:
 
     # Two methods over several seeds, on data that no choice was based on. The prediction
     # comes first, and it is committed, so that no run is marked as dirty.
-    run(project, "just", "logbook", "new", "trivial-vs-mean")
-    (page,) = (project / "reports" / "logbook").glob("*_trivial-vs-mean.md")
-    text = page.read_text(encoding="utf-8")
-    for name in ("Question", "Prediction"):
-        text = text.replace(f"## {name}\n", f"## {name}\n\nThe model wins.\n")
-    page.write_text(text, encoding="utf-8")
+    page = start_page(project, "trivial-vs-mean")
     run(project, "git", "add", "--all")
     run(project, "git", "commit", "--quiet", "--no-verify", "--message", "Predict the result")
 
@@ -396,7 +426,8 @@ def test_minimal_project_works(tmp_path: Path) -> None:
         "fusion-mean": ("experiment=exp_001_baseline", "name=fusion-mean"),
     }
     for label, choice in methods.items():
-        train(project, "-m", "seed=1,2,3,4,5", "hardware=cpu_smoke", *choice)
+        sweep = ("seed=1,2,3,4,5", "hardware=cpu_smoke", "page=trivial-vs-mean")
+        train(project, "-m", *sweep, *choice)
         folders = sorted((project / "runs").glob(f"*_{label}_*/"))
         ends = [re.sub(r"^[\d-]+_", "", folder.name) for folder in folders]
         commit = run(project, "git", "rev-parse", "HEAD")[:7]
@@ -450,6 +481,20 @@ def test_minimal_project_works(tmp_path: Path) -> None:
 
     run(project, "git", "add", "--all")
     run(project, "uv", "run", "--no-sync", "pre-commit", "run", "--all-files")
+
+    # A commit with a page that skips a step is refused, and so is the next one after it.
+    text = page.read_text(encoding="utf-8")
+    page.write_text(text.replace("## Decision\n", "## Decision\n\nKeep it.\n"), encoding="utf-8")
+    commit = ("git", "commit", "--quiet", "--message", "Decide")
+    run(project, "git", "add", "--all")
+    assert "a decision, but no result" in run(project, *commit, ok=False)
+    run(project, "git", "commit", "--quiet", "--no-verify", "--message", "Skip the hooks")
+    (project / "docs" / "note.md").write_text("Something else\n", encoding="utf-8")
+    run(project, "git", "add", "--all")
+    assert "a decision, but no result" in run(project, *commit, ok=False)
+    page.write_text(text, encoding="utf-8")
+    run(project, "git", "add", "--all")
+    run(project, *commit)
 
 
 @pytest.mark.e2e

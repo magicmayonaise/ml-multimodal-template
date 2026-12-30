@@ -17,9 +17,11 @@ from {{ package_name }}.eval.logbook import (
     find_page,
     new_page,
     read_page,
+    require_page,
 )
 from {{ package_name }}.training.loop import run_experiment
 from {{ package_name }}.utils.naming import EXAMPLE
+from {{ package_name }}.utils.reproducibility import read_committed
 
 pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,9 +37,20 @@ def fill(page: Path, *sections: str) -> None:
     page.write_text(text, encoding="utf-8")
 
 
-def train(folder: Path) -> Path:
-    run_experiment(load_config("hardware=cpu_smoke"), folder)
+def train(folder: Path, page: str = "mean-vs-gated") -> Path:
+    run_experiment(load_config("hardware=cpu_smoke", f"page={page}"), folder)
     return folder
+
+
+def script(folder: Path, name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, str(ROOT / "scripts" / name), *arguments]
+    return subprocess.run(command, cwd=folder, capture_output=True, text=True, encoding="utf-8")
+
+
+def commit(folder: Path) -> None:
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    for command in (("init", "-q"), ("add", "-A"), (*identity, "commit", "-qm", "Predict")):
+        subprocess.run(["git", *command], cwd=folder, check=True)
 
 
 def test_the_pages_of_this_project_are_in_order() -> None:
@@ -97,6 +110,10 @@ def test_runs_that_cannot_be_logged_are_errors(tmp_path: Path) -> None:
         new_page(tmp_path, "a", TODAY)
     with pytest.raises(FileNotFoundError, match="just logbook new b"):
         add_runs(tmp_path, "b", [])
+    trial = tmp_path / "runs" / SECOND
+    run_experiment(load_config("hardware=cpu_smoke"), trial)
+    with pytest.raises(ValueError, match="a trial without a page"):
+        add_runs(tmp_path, "a", [trial])
     run = train(tmp_path / "runs" / EXAMPLE)
     (run / "summary.json").unlink()
     with pytest.raises(ValueError, match="did not finish"):
@@ -109,28 +126,87 @@ def test_runs_that_cannot_be_logged_are_errors(tmp_path: Path) -> None:
         add_runs(tmp_path, "a", [run])
 
 
-def test_both_scripts(tmp_path: Path) -> None:
-    def script(name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
-        command = [sys.executable, str(ROOT / "scripts" / name), *arguments]
-        return subprocess.run(
-            command, cwd=tmp_path, capture_output=True, text=True, encoding="utf-8"
-        )
+def test_a_reused_baseline_names_the_page_it_was_trained_for(tmp_path: Path) -> None:
+    fill(new_page(tmp_path, "mean-vs-max", TODAY), "Question", "Prediction")
+    page, _ = add_runs(tmp_path, "mean-vs-max", [train(tmp_path / EXAMPLE)])
+    assert "(trained for mean-vs-gated)" in page.read_text(encoding="utf-8")
+    assert read_page(page).runs == (EXAMPLE,)
 
-    assert "No pages yet" in script("logbook.py").stdout
-    assert script("logbook.py", "new", "mean-vs-gated").returncode == 0
+
+def test_an_experiment_starts_with_a_committed_prediction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def refusal() -> str:
+        with pytest.raises(ValueError) as error:
+            require_page(tmp_path, "a", read_committed)
+        return str(error.value)
+
+    assert "just logbook new a" in refusal()
+    page = new_page(tmp_path, "a", TODAY)
+    assert "write the question" in refusal()
+    fill(page, "Question")
+    assert "write the prediction" in refusal()
+    fill(page, "Prediction")
+    assert require_page(tmp_path, "a", read_committed) == page  # without git, nobody can check
+
+    subprocess.run(["git", "init", "-q"], check=True)
+    assert "commit the question" in refusal()
+    commit(tmp_path)
+    assert require_page(tmp_path, "a", read_committed) == page
+    fill(page, "Prediction")  # changed after the commit
+    assert "commit the question" in refusal()
+    commit(tmp_path)
+
+    add_runs(tmp_path, "a", [train(tmp_path / "runs" / EXAMPLE, "a")])
+    fill(page, "Result")  # part of the runs are done, and more may follow
+    assert require_page(tmp_path, "a", read_committed) == page
+    fill(page, "Decision")
+    assert "already has a decision" in refusal()
+    page.write_text("x\n", encoding="utf-8")
+    assert "needs these sections" in refusal()
+
+
+def test_training_asks_for_the_page(tmp_path: Path) -> None:
+    longer = ("hardware=cpu_smoke", "train.max_steps=3")
+    # The folder of `just smoke` is no way around the page.
+    scratch = script(tmp_path, "train.py", *longer, "hydra.run.dir=runs/smoke/a")
+    assert scratch.returncode != 0 and "needs a logbook page" in scratch.stderr
+    assert not (tmp_path / "runs" / "smoke" / "a" / "provenance.json").exists()
+
+    page = new_page(tmp_path / "reports" / "logbook", "mean", TODAY)
+    fill(page, "Question", "Prediction")
+    commit(tmp_path)
+    done = script(tmp_path, "train.py", *longer, "page=mean", "name=mean")
+    assert "steps: 3" in done.stdout, done.stderr
+    assert "Added 1 run(s)" in script(tmp_path, "logbook.py", "add", "mean", "runs/*_mean_*").stdout
+
+
+def test_the_scripts(tmp_path: Path) -> None:
+    assert "No pages yet" in script(tmp_path, "logbook.py").stdout
+    assert script(tmp_path, "logbook.py", "new", "mean-vs-gated").returncode == 0
     page = find_page(tmp_path / "reports" / "logbook", "mean-vs-gated")
     assert page is not None
-    assert "next: write the question" in script("logbook.py").stdout
-    assert "cannot be a label" in script("logbook.py", "new", "Mean vs gated").stderr
+    assert "next: write the question" in script(tmp_path, "logbook.py").stdout
+    assert "cannot be a label" in script(tmp_path, "logbook.py", "new", "Mean vs gated").stderr
     fill(page, "Question", "Prediction")
     train(tmp_path / "runs" / EXAMPLE)
     # The quotes keep the shell from expanding *, as PowerShell never does.
-    added = script("logbook.py", "add", "mean-vs-gated", "runs/*_fusion-mean_*")
+    added = script(tmp_path, "logbook.py", "add", "mean-vs-gated", "runs/*_fusion-mean_*")
     assert "Added 1 run(s)" in added.stdout, added.stderr
-    assert "nothing matches" in script("logbook.py", "add", "mean-vs-gated", "runs/x*").stderr
+    missing = script(tmp_path, "logbook.py", "add", "mean-vs-gated", "runs/x*")
+    assert "nothing matches" in missing.stderr
 
-    assert script("check_layout.py").returncode == 0
+    assert script(tmp_path, "check_layout.py").returncode == 0
     (tmp_path / "runs" / EXAMPLE).rename(tmp_path / "runs" / "best")
-    done = script("check_layout.py")
+    done = script(tmp_path, "check_layout.py")
     assert done.returncode != 0
     assert "best was made as" in done.stdout
+
+    # The commit hook looks only at the pages: git ignores runs/.
+    assert script(tmp_path, "logbook.py", "check").returncode == 0
+    fill(page, "Decision")
+    done = script(tmp_path, "logbook.py", "check")
+    assert done.returncode != 0
+    assert "a decision, but no result" in done.stdout

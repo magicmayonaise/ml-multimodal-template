@@ -25,7 +25,7 @@ just ci          # check, test, and train two small models
 - A held-out test split that is scored once, and comparisons over several training seeds.
 - A trivial baseline, and one command that trains it and the model and compares them.
 - One name for every run, built by the code: the folder, the tracker, the reports and the logbook all use it. Weights & Biases or MLflow also get a group per experiment, a job type and tags.
-- A logbook with one page per experiment, from the question to the decision, and a test that fails if a page skips a step.
+- A logbook with one page per experiment, from the question to the decision. Training refuses to start without a committed question and prediction, and every commit and CI check that no page skips a step.
 - Bit-exact reproducibility tests on the CPU, exact resume from a checkpoint, and a `provenance.json` for every run.
 - Configuration that is validated before a run starts, so a misspelled option is an error.
 - Ruff, ty, import-linter, pre-commit, gitleaks, property-based tests and an overfit-one-batch test.
@@ -173,6 +173,8 @@ A misspelled name in a config file is an error too, because the classes accept n
 > **From a version with basedpyright:** ty now checks the types. Run `just setup` (or `just setup-gpu`) after the update and commit `uv.lock`, or `just check` fails. Replace your own `# pyright: ignore` comments with `# ty: ignore`.
 
 > **From a version with `runs/<date>/<time>/`:** the code now names every run. Replace `hydra.run.dir=runs/x` and `hydra.sweep.dir=runs/sweeps/x` in your own scripts with `name=x`. A label takes lowercase letters, digits and single hyphens. Old run folders keep working with `just predict` and `just evaluate`, and `just layout` leaves them alone. `just logbook add` needs a named run. Reports no longer have an Interpretation section: write it in the logbook.
+
+> **From a version without `page=`:** a run of more than two steps now needs a logbook page. Add `page=<label>` to your own training commands and scripts, and commit the question and the prediction of that page first. Pages, runs and reports you already have keep working. If you changed the `hydra` section of `configs/train.yaml`, take the new `run_name` lines. The next commit checks every page, so fix the ones that `just logbook check` names.
 
 > Switching an option off deletes its files, including your edits to them.
 

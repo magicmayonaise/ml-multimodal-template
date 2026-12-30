@@ -27,7 +27,7 @@ MAX_LABEL = 40
 LABEL = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 SCRATCH = "smoke"  # runs/smoke/ is overwritten by every `just smoke`
 # Options that do not change what is compared. Runs that share all others form a group.
-NOT_SETTINGS = frozenset({"name", "seed", "resume", "tracking"})
+NOT_SETTINGS = frozenset({"name", "page", "seed", "resume", "tracking"})
 
 COMMIT = r"[0-9a-f]{7}|nogit"
 EXAMPLE = "20260131-140509_fusion-mean_local_s42_1a2b3c4"
@@ -89,6 +89,8 @@ class RunLabels(_Record):
 
 def check_label(text: str) -> str:
     """Return the label, or raise with a suggestion."""
+    if not isinstance(text, str):  # Hydra reads name=2026 as a number
+        raise ValueError(f"{text!r} cannot be a label: start it with a word")
     if not re.fullmatch(LABEL, text) or len(text) > MAX_LABEL:
         hint = f", such as {fixed!r}" if (fixed := _slug(text)) else ""
         raise ValueError(
@@ -101,8 +103,6 @@ def check_label(text: str) -> str:
 def choose_label(name: str | None, experiment: str | None) -> str:
     """Use the `name` option, or else the experiment: exp_001_baseline is exp001-baseline."""
     if name is not None:
-        if not isinstance(name, str):  # Hydra reads name=2026 as a number
-            raise ValueError(f"{name!r} cannot be a label: start it with a word")
         return check_label(name)
     if experiment is None or experiment == "null":
         return "adhoc"
@@ -131,7 +131,8 @@ def label_run(folder: str, config: Mapping[str, Any]) -> RunLabels:
         name = None  # a scratch folder, such as the ones of `just smoke`
     label = name.label if name else "scratch"
     text = json.dumps(settings_of(config), sort_keys=True, default=str)
-    tags = [name.platform if name else detect_platform(), f"data:{data_name(config)}"]
+    page = f"page:{config['page']}" if config.get("page") else "no-page"
+    tags = [name.platform if name else detect_platform(), f"data:{data_name(config)}", page]
     if name and name.dirty:
         tags.append("dirty")
     return RunLabels(

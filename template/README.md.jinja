@@ -33,7 +33,7 @@ New here, or something went wrong? [docs/workflow.md](docs/workflow.md) shows wh
 | `just smoke` | Train the trivial baseline and the model for two steps, then compare them |
 | `just predict ...` | Score a finished run on another split, such as `test` |
 | `just evaluate ...` | Compare two runs, or two methods over several seeds |
-| `just logbook ...` | List the experiments, start a page with `new`, or write runs into it with `add` |
+| `just logbook ...` | List the experiments, start a page with `new`, write runs into it with `add`, or `check` every page |
 | `just layout` | Find renamed runs, and logbook pages that skip a step |
 {%- if include_curator %}
 | `just curate` | Build shards and a manifest in `curation/` |
@@ -45,8 +45,15 @@ New here, or something went wrong? [docs/workflow.md](docs/workflow.md) shows wh
 Choose a hardware profile. There is no default, so a run never lands on the wrong device by accident.
 
 ```bash
-uv run python scripts/train.py hardware=mps experiment=exp_001_baseline
-uv run python scripts/train.py hardware=cuda_8gb name=fusion-mean model.fusion=mean train.max_steps=500
+uv run python scripts/train.py hardware=cpu_smoke      # a trial: two steps, no page
+just logbook new mean-vs-trivial                       # an experiment starts with a page
+```
+
+Write the question and the prediction on the page in `reports/logbook/`, and commit it. Training refuses to start before that. Then name the page in every run:
+
+```bash
+uv run python scripts/train.py hardware=mps page=mean-vs-trivial experiment=exp_001_baseline
+uv run python scripts/train.py hardware=cuda_8gb page=mean-vs-trivial name=fusion-mean model.fusion=mean train.max_steps=500
 ```
 
 | Profile | Use it for |

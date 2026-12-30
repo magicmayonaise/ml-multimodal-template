@@ -17,17 +17,17 @@ gh pr status                       # open pull requests and their checks
 | Step | Type | Continue when |
 | --- | --- | --- |
 | 1 Branch | `git switch main`, `git pull`, `git switch -c 12-short-name` | You are on the new branch |
-| 2 Frame | Fill in `specs/`, then `just logbook new <label>` | A result that would prove you wrong is written down |
+| 2 Frame | Fill in `specs/`, then `just logbook new <label>` | The question, and a result that would prove you wrong, are on the page |
 | 3 Test first | `just test tests/test_my_change.py` | It failed, and now it passes |
 | 4 Check | `just fix`, `just ci` | The last line says that every run and every logbook page has its place |
-| 5 Commit, then train | `git add -A`, `git commit`, then `scripts/train.py` with `name=<label>` for **both** sides | No run name contains `-dirty` |
+| 5 Commit, then train | `git add -A`, `git commit`, then `scripts/train.py` with the same `page=<label>` and its own `name=<label>` for **each** side | No run name contains `-dirty` |
 | 6 Evaluate | `just evaluate --group-col group_id ...` | You read the **sign** of Observed Δ and every note |
 | 7 Record | `just logbook add <label> <runs>`, then write the result and the decision | `just logbook` says `done` |
 | 8 Review and merge | `REVIEW.md`, then `git push -u origin HEAD`, `gh pr create`, `gh pr checks --watch`, `gh pr merge --merge --delete-branch` | Every check passed |
 
 **Three rules that save a result**
 
-1. Commit **before** you train, and commit each report and logbook page before the next run.
+1. Commit **before** you train, and commit each report and logbook page before the next run. Without a committed question and prediction, training refuses to start.
 2. `yes` means different, not better.
 3. Never squash a branch that holds results.
 

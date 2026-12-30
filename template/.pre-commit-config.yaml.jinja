@@ -40,6 +40,12 @@ repos:
         language: system
         types: [python]
         pass_filenames: false
+      - id: logbook
+        name: logbook
+        entry: uv run --no-sync python scripts/logbook.py check
+        language: system
+        always_run: true
+        pass_filenames: false
       # Manual, so commits work offline:
       #   uv run pre-commit run semgrep --hook-stage manual --all-files
       - id: semgrep
