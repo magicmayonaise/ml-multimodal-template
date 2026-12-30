@@ -41,10 +41,10 @@ start in UTC    label       platform seed commit
 
 | Part | Where it comes from |
 | --- | --- |
-| Label | `name=fusion-mean`. Without it, the experiment: `exp_001_baseline` becomes `exp001-baseline`. Without both, `adhoc` |
+| Label | `name=fusion-mean`. Without it, the experiment: `exp_001_baseline` becomes `exp001-baseline`. Without both, `adhoc`. Use lowercase letters, digits and single hyphens |
 | Platform | `local`, `kaggle`, `colab` or `ci`. For another machine, set `RUN_PLATFORM`, such as `export RUN_PLATFORM=cluster` |
 | `-dirty` | Added after the commit if some code was not committed |
-| `_j3` | Added at the end for job 3 of a sweep |
+| `_j3` | Added at the end in a sweep: the number of the job, counted from 0 |
 
 - **One name:** the folder in `runs/`{% if experiment_tracker == 'wandb' %}, the Weights & Biases run{% elif experiment_tracker == 'mlflow' %}, the MLflow run{% endif %}, the reports and the logbook all use it. Training refuses a folder that you type, and never overwrites a finished run.
 - **Labels:** every run also gets a group, a job type and tags, saved in `provenance.json`{% if experiment_tracker != 'local' %} and sent to the tracker{% endif %}. The group is the label and a short code for the settings, so the seeds of one experiment share a group.
@@ -156,6 +156,8 @@ uv run python scripts/train.py hardware=cpu_smoke data=<your-dataset>
 
 **Situation:** the data loads, and you want to know whether the model learns anything.
 
+Start a page with `just logbook new mean-vs-trivial`, write the question and the prediction, and commit it. Then train both sides and compare them:
+
 ```bash
 uv run python scripts/train.py hardware=cuda_8gb experiment=exp_000_trivial
 uv run python scripts/train.py hardware=cuda_8gb experiment=exp_001_baseline
@@ -168,7 +170,7 @@ The `*` stands for the parts of the name that differ from run to run. If you tra
 
 `exp_001_baseline` uses the synthetic data. Add `data=multimodal_v1` to both runs for your own.
 
-Then open the report in `reports/eval/`. It holds only numbers. Write what they mean in the [logbook](#names-labels-and-the-logbook), and commit both.
+Then open the report in `reports/eval/`. It holds only numbers. Write the runs into the page with `just logbook add mean-vs-trivial runs/*_exp000-trivial_* runs/*_exp001-baseline_*`, add the result and your decision, and commit the page with the report. [Names, labels and the logbook](#names-labels-and-the-logbook) explains each step.
 
 **Done when:** the adjusted p-value is below 0.05, the difference is in the right direction and large enough to matter, and you copied every note.
 
