@@ -4,11 +4,12 @@
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import pyarrow.parquet as pq
 import pytest
 
-from run import load_config, run
+from run import load_config, run, synthetic_records
 
 
 @pytest.fixture
@@ -17,9 +18,21 @@ def overrides(tmp_path: Path) -> list[str]:
     return [f"output.{key}={(tmp_path / name).as_posix()}" for key, name in folders.items()]
 
 
+@pytest.fixture(autouse=True)
+def small_synthetic_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test the pipeline without raw data, which CI does not have."""
+    source = {"num_records": 256, "records_per_group": 4, "num_classes": 4, "seed": 0}
+
+    def load(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+        return synthetic_records({**cfg, "source": source})
+
+    monkeypatch.setattr("run.load_records", load)
+
+
 def test_pipeline_writes_a_consistent_dataset(tmp_path: Path, overrides: list[str]) -> None:
     manifest = run(load_config(overrides))
-    assert json.loads((tmp_path / "manifests" / "multimodal_v1.json").read_text()) == manifest
+    file = f"{manifest['name']}.json"
+    assert json.loads((tmp_path / "manifests" / file).read_text()) == manifest
     assert {shard["split"] for shard in manifest["shards"]} == {"train", "val", "test"}
 
     ids: list[str] = []
@@ -35,7 +48,7 @@ def test_pipeline_writes_a_consistent_dataset(tmp_path: Path, overrides: list[st
     assert len(ids) == len(set(ids))
     assert all(len(splits) == 1 for splits in splits_of_group.values())
 
-    report = json.loads((tmp_path / "reports" / "multimodal_v1.json").read_text())
+    report = json.loads((tmp_path / "reports" / file).read_text())
     assert report["kept"] == len(ids)
     assert report["input"] == report["kept"] + sum(report["dropped"].values())
     assert report["dropped"]["duplicate_content"] == 1

@@ -226,6 +226,20 @@ def test_curation_imports_are_banned_in_the_package(tmp_path: Path) -> None:
     assert "fine.py" not in output
 
 
+def test_only_the_package_needs_types(tmp_path: Path) -> None:
+    project = render(tmp_path / "p", **MINIMAL)
+    source = "def area(width, height):\n    return width * height\n"
+    (project / "src" / "my_ml_project" / "area.py").write_text(source)
+    (project / "tests" / "area.py").write_text(source)
+    cell = {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None}
+    cells = [cell | {"id": "a", "source": source.rstrip()}]
+    notebook = {"cells": cells, "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+    (project / "notebooks" / "look.ipynb").write_text(json.dumps(notebook))
+    output = run(project, "ruff", "check", "--no-cache", "--output-format=concise", ".", ok=False)
+    assert output.count("ANN001") == 2
+    assert "notebooks" not in output and "tests" not in output
+
+
 def test_update_applies_template_changes(tmp_path: Path) -> None:
     source = tmp_path / "template"
     shutil.copytree(
@@ -271,15 +285,18 @@ def check_that_gates_can_fail(project: Path) -> None:
     package = project / "src" / "my_ml_project"
     tests = ("uv", "run", "--no-sync", "pytest", "-q", "tests/test_architecture.py")
     layers = ("uv", "run", "--no-sync", "lint-imports", "--no-logo")
+    types = ("uv", "run", "--no-sync", "ty", "check")
     upward = "\nfrom my_ml_project.training import losses  # noqa: E402, F401\n"
     mistakes = [
         (package / "models" / "system.py", upward, layers, "not allowed to import"),
         (package / "extra.py", "", layers, "extra"),
+        (package / "utils" / "hashing.py", '\nCOUNT: int = "one"\n', types, "invalid-assignment"),
         (project / "configs/hardware/mps.yaml", "\nspeling: 1\n", tests, "speling"),
         (project / "TASK-stray.md", "x\n", tests, "TASK-stray.md"),
     ]
     run(project, *tests)
     run(project, *layers)
+    run(project, *types)
     for path, text, command, reason in mistakes:
         original = path.read_text(encoding="utf-8") if path.exists() else None
         path.write_text((original or "") + text, encoding="utf-8")
@@ -398,6 +415,21 @@ def test_full_project_works(tmp_path: Path) -> None:
     # Curation runs in its own environment, and training accepts what it produces.
     run(project, "just", "test-curation")
     run(project, "just", "curate")
+
+    # The curation tests still pass with a real dataset, although CI does not have its raw data.
+    pipeline = project / "curation" / "pipelines" / "run.py"
+    settings = project / "curation" / "configs" / "base_ray.yaml"
+    originals = {path: path.read_text(encoding="utf-8") for path in (pipeline, settings)}
+    stub = "return synthetic_records(cfg)"
+    no_data = originals[pipeline].replace(stub, "raise FileNotFoundError")
+    renamed = originals[settings].replace("name: multimodal_v1", "name: my_dataset")
+    assert no_data != originals[pipeline] and renamed != originals[settings]
+    pipeline.write_text(no_data, encoding="utf-8")
+    settings.write_text(renamed, encoding="utf-8")
+    run(project, "just", "test-curation")
+    for path, original in originals.items():
+        path.write_text(original, encoding="utf-8")
+
     training = ("hardware=cpu_smoke", "tracking.enabled=true", "data=multimodal_v1")
     train(project, *training)
     newest = newest_run(project)

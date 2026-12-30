@@ -37,7 +37,7 @@ check: _env
     uv lock --check
     uv run ruff check .
     uv run ruff format --check .
-    uv run basedpyright src/
+    uv run ty check
     uv run lint-imports --no-logo
 
 # Fix lint and formatting

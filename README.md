@@ -26,7 +26,7 @@ just ci          # check, test, and train two small models
 - A trivial baseline, and one command that trains it and the model and compares them.
 - Bit-exact reproducibility tests on the CPU, exact resume from a checkpoint, and a `provenance.json` for every run.
 - Configuration that is validated before a run starts, so a misspelled option is an error.
-- Ruff, basedpyright, import-linter, pre-commit, gitleaks, property-based tests and an overfit-one-batch test.
+- Ruff, ty, import-linter, pre-commit, gitleaks, property-based tests and an overfit-one-batch test.
 
 ## Options
 
@@ -97,11 +97,77 @@ my-project/
 └── pyproject.toml         # Dependencies and tool settings
 ```
 
+## Ruff, ty and Pydantic
+
+Every generated project comes with these set up. Ruff and ty read the code without running it. Pydantic checks the values while a script runs.
+
+| Tool | What it catches | Set up in | Runs with |
+| --- | --- | --- | --- |
+| [Ruff](https://docs.astral.sh/ruff/) | Likely bugs, banned imports, formatting, and arguments without a type in `src/` | `[tool.ruff]` in `pyproject.toml` | `just check`, `just fix`, every commit, CI |
+| [ty](https://docs.astral.sh/ty/) | Values used as the wrong type | `[tool.ty]` in `pyproject.toml` | `just check`, CI |
+| [Pydantic](https://pydantic.dev/docs/validation/latest/get-started/) | Wrong settings and broken data manifests | `src/<package_name>/contracts.py` | `scripts/train.py`, `scripts/predict.py`, and any code that loads a manifest |
+
+### Ruff
+
+`just check` reports problems and changes nothing. `just fix` repairs what Ruff can repair safely and formats the code. `just setup` also installs a commit hook that does the same for the files you commit. If the hook changes a file, the commit stops: add the file and commit again.
+
+Besides the usual rules, the project bans a few imports and says what to use instead. With `import pickle` in a file, `just check` stops and says:
+
+```text
+TID251 `pickle` is banned: Loading a pickle can run code. Use safetensors, Parquet or JSON.
+```
+
+The other bans are `torch.load`, and `ray` and `nemo_curator` outside `curation/`. To add one, extend `[tool.ruff.lint.flake8-tidy-imports.banned-api]`.
+
+### ty
+
+ty compares the types in `src/` with how the code uses them. If you add this line to a module, `just check` stops:
+
+```python
+COUNT: int = "one"
+```
+
+```text
+error[invalid-assignment]: Object of type `Literal["one"]` is not assignable to `int`
+```
+
+Warnings fail the check too. The commit hook does not run ty, so run `just check` before you push.
+
+### Pydantic
+
+Each part of the configuration has a class in `contracts.py` that lists its fields and the values they accept:
+
+```python
+class TrainSettings(_Contract):
+    max_steps: PositiveInt
+    learning_rate: PositiveFloat
+    modality_dropout: Annotated[float, Field(ge=0, lt=1)]
+    # ... and the other training settings
+```
+
+`scripts/train.py` checks the whole configuration before it loads data or a model. This run stops at once, and the error says why:
+
+```bash
+uv run python scripts/train.py hardware=cpu_smoke train.learning_rate=-1
+```
+
+```text
+1 validation error for RunConfig
+train.learning_rate
+  Input should be greater than 0 [type=greater_than, input_value=-1, input_type=int]
+```
+
+A misspelled name in a config file is an error too, because the classes accept no extra fields. To add a setting, add it to the class and to the matching file in `configs/`.
+
+`contracts.py` also describes the data manifests and dataset licenses, so a shard with a malformed checksum or a path outside the data folder is rejected.
+
 ## Update a project
 
 > **From a version without `group_id`:** shards and manifests now use schema version 2. Add a `group_id` column to your shards, set `schema_version` to 2 and add `data/manifests/licenses.yaml`. In your own configs, replace `deterministic: true` with `determinism: strict`.
 
 > **If you have your own synthetic data config:** add `seed: 42` to it. The data no longer follows the training seed.
+
+> **From a version with basedpyright:** ty now checks the types. Run `just setup` (or `just setup-gpu`) after the update and commit `uv.lock`, or `just check` fails. Replace your own `# pyright: ignore` comments with `# ty: ignore`.
 
 > Switching an option off deletes its files, including your edits to them.
 
