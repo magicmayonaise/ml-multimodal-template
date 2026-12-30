@@ -24,6 +24,8 @@ just ci          # check, test, and train two small models
 - A [workflow guide](template/docs/workflow.md.jinja) with step-by-step scenarios: a first dataset, a fair comparison, a leaked key, a red CI.
 - A held-out test split that is scored once, and comparisons over several training seeds.
 - A trivial baseline, and one command that trains it and the model and compares them.
+- One name for every run, built by the code: the folder, the tracker, the reports and the logbook all use it. Weights & Biases or MLflow also get a group per experiment, a job type and tags.
+- A logbook with one page per experiment, from the question to the decision, and a test that fails if a page skips a step.
 - Bit-exact reproducibility tests on the CPU, exact resume from a checkpoint, and a `provenance.json` for every run.
 - Configuration that is validated before a run starts, so a misspelled option is an error.
 - Ruff, ty, import-linter, pre-commit, gitleaks, property-based tests and an overfit-one-batch test.
@@ -76,20 +78,21 @@ my-project/
 ├── notebooks/
 ├── reports/
 │   ├── curation/          # Drop reports (include_curator)
-│   └── eval/              # Model comparisons
-├── runs/                  # One folder per run, ignored by git
-├── scripts/               # Command-line entry points: train, predict, evaluate, sync
+│   ├── eval/              # Model comparisons: numbers only
+│   └── logbook/           # One page per experiment, from question to decision
+├── runs/                  # One folder per run, named by the code, ignored by git
+├── scripts/               # Command-line entry points: train, predict, evaluate, logbook, sync
 ├── specs/                 # Intent, specification and plan
 ├── src/
 │   └── <package_name>/    # All reusable code
 │       ├── data/          # Datasets, manifests, transforms and collators
-│       ├── eval/          # Metrics, significance test and export
+│       ├── eval/          # Metrics, significance test, logbook and export
 │       ├── models/
 │       │   ├── encoders/  # One encoder per modality
 │       │   ├── fusion/    # Combines the modalities
 │       │   └── heads/     # Task outputs
 │       ├── training/      # Loop, losses and callbacks
-│       ├── utils/         # Checkpoints, hashing and seeding
+│       ├── utils/         # Run names, checkpoints, hashing and seeding
 │       └── contracts.py   # Schemas for configs and data
 ├── tests/
 ├── AGENTS.md              # Rules for coding agents
@@ -168,6 +171,8 @@ A misspelled name in a config file is an error too, because the classes accept n
 > **If you have your own synthetic data config:** add `seed: 42` to it. The data no longer follows the training seed.
 
 > **From a version with basedpyright:** ty now checks the types. Run `just setup` (or `just setup-gpu`) after the update and commit `uv.lock`, or `just check` fails. Replace your own `# pyright: ignore` comments with `# ty: ignore`.
+
+> **From a version with `runs/<date>/<time>/`:** the code now names every run. Replace `hydra.run.dir=runs/x` and `hydra.sweep.dir=runs/sweeps/x` in your own scripts with `name=x`. A label takes lowercase letters, digits and single hyphens. Old run folders keep working with `just predict` and `just evaluate`, and `just layout` leaves them alone. `just logbook add` needs a named run. Reports no longer have an Interpretation section: write it in the logbook.
 
 > Switching an option off deletes its files, including your edits to them.
 

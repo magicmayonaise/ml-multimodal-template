@@ -11,11 +11,14 @@ data/datasets.py --> data/collators.py --> models/system.py --> training/loop.py
                                              classify             provenance
                                                                        |
                                                                        v
-                                                runs/<date>/<time>/predictions_val.jsonl
+                                                runs/<run>/predictions_val.jsonl
                                                                        |  scripts/predict.py adds
                                                                        |  predictions_test.jsonl
                                                                        v
                                                 scripts/evaluate.py --> reports/eval/
+                                                                       |  scripts/logbook.py
+                                                                       v
+                                                reports/logbook/: question to decision
 ```
 
 ## Model
@@ -55,6 +58,21 @@ The report adds a note when there are fewer than 30 groups or when the differenc
 With several seeds, each sample's scores are averaged over the seeds before the test, so 5 seeds do not count as 5 times the data. How much the difference varies between seeds is a separate question, with its own table. It uses a paired t-interval, because swapping labels cannot reach p < 0.05 with 5 seeds.
 
 F1 and perplexity are not averages over samples. `paired_test` takes their per-sample counts and recomputes the metric for every resample.
+
+## Experiment records
+
+Each practice has one place that enforces it:
+
+| Practice | Enforced by |
+| --- | --- |
+| One name everywhere | `scripts/train.py` builds the folder's name with a resolver that Hydra calls, and refuses a typed one. `RunName`, a Pydantic model in `utils/naming.py`, defines the format |
+| Nothing is overwritten | `run_experiment` stops if the folder already holds a run. Only `runs/smoke/` is reused |
+| Everything to repeat a run | `capture_provenance` saves the config, seed, commit, `uv.lock` checksum and manifest checksum before training starts |
+| Seeds belong together | The group is a checksum of all settings except `name`, `seed`, `resume` and `tracking`. `scripts/evaluate.py` uses the same list to pair runs |
+| Labels for sorting | `label_run` creates them, and `training/callbacks.py` hands them to the tracker |
+| A record per experiment | `Page`, a Pydantic model in `eval/logbook.py`, checks the order of the sections. `tests/test_logbook.py` runs it on every page |
+
+Three things stay with people: whether the text of a page is true, whether the prediction was committed before the runs, and whether five seeds were enough. The report adds a note for uncommitted code, different data and too few seeds.
 
 ## Reproducibility
 

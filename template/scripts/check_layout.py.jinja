@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: {{ license }}
+"""Find runs that were renamed or moved, and logbook pages that break the rules.
+
+python scripts/check_layout.py
+"""
+
+import sys
+from pathlib import Path
+
+from {{ package_name }}.eval.logbook import check_logbook
+from {{ package_name }}.utils.naming import check_runs
+
+
+def main() -> None:
+    problems = [*check_runs(Path("runs")), *check_logbook(Path("reports/logbook"))]
+    for problem in problems:
+        print(problem)
+    if problems:
+        sys.exit(f"{len(problems)} problem(s) in runs/ and reports/logbook/")
+    print("Every run and every logbook page has its place")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: {{ license }}
+"""Keep one page per experiment in reports/logbook/.
+
+python scripts/logbook.py                             # every page and its next step
+python scripts/logbook.py new fusion-mean-vs-gated    # before the first run
+python scripts/logbook.py add fusion-mean-vs-gated "runs/*_fusion-mean_*"
+"""
+
+import argparse
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+from {{ package_name }}.eval.logbook import (
+    add_runs,
+    explain,
+    new_page,
+    read_page,
+)
+from {{ package_name }}.utils.naming import expand_paths
+
+LOGBOOK = Path("reports/logbook")
+
+
+def list_pages() -> None:
+    pages = sorted(LOGBOOK.glob("*.md"))
+    if not pages:
+        print("No pages yet. Start one: just logbook new <label>")
+    for path in pages:
+        try:
+            page = read_page(path)
+            print(f"{path.as_posix()}: {len(page.runs)} run(s), next: {page.next_step}")
+        except ValueError as error:
+            print(f"{path.as_posix()}: {explain(error)}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Keep one page per experiment.")
+    commands = parser.add_subparsers(dest="command")
+    new = commands.add_parser("new", help="start a page")
+    new.add_argument("label", help="lowercase words with hyphens, such as fusion-mean-vs-gated")
+    add = commands.add_parser("add", help="write finished runs into a page")
+    add.add_argument("label")
+    add.add_argument("runs", type=Path, nargs="+", metavar="RUN", help="its folder; * works")
+    args = parser.parse_args()
+    try:
+        if args.command == "new":
+            path = new_page(LOGBOOK, args.label, datetime.now(UTC))
+            print(f"Wrote {path.as_posix()}. Write the question and the prediction, then commit it")
+        elif args.command == "add":
+            path, count = add_runs(LOGBOOK, args.label, expand_paths(args.runs))
+            print(f"Added {count} run(s) to {path.as_posix()}")
+        else:
+            list_pages()
+    except ValueError as error:
+        sys.exit(f"error: {explain(error)}")
+    except OSError as error:
+        sys.exit(f"error: {error}")
+
+
+if __name__ == "__main__":
+    main()

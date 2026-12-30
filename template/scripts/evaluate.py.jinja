@@ -6,10 +6,13 @@ numeric column per metric, for any kind of task. If `y_true` and `y_pred` are cl
 macro-F1 is added. Training writes such a file for every run.
 
 python scripts/evaluate.py --group-col group_id \
-    --baseline-preds runs/A/predictions_val.jsonl --candidate-preds runs/B/predictions_val.jsonl
+    --baseline-preds "runs/*_exp000-trivial_*/predictions_val.jsonl" \
+    --candidate-preds "runs/*_exp001-baseline_*/predictions_val.jsonl"
 
 To compare methods and not only two checkpoints, pass the files of several seeds on each side.
 They are paired by the seed in the provenance.json next to each file.
+
+The report holds only what was measured. What it means belongs in the logbook: `just logbook`.
 """
 
 import argparse
@@ -21,11 +24,12 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from numbers import Real
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
 import pyarrow.parquet as pq
+from pydantic import BaseModel, ConfigDict
 
 from {{ package_name }}.eval.significance import (
     FEW_SEEDS,
@@ -41,6 +45,13 @@ from {{ package_name }}.eval.significance import (
     paired_test,
     seed_summary,
 )
+from {{ package_name }}.utils.naming import (
+    code_version,
+    data_version,
+    expand_paths,
+    read_provenance,
+    settings_of,
+)
 
 NOT_METRICS = {"sample_id", "group_id", "y_true", "y_pred"}
 SEED_NOTE = (
@@ -55,6 +66,23 @@ SEEDS_NOTE = (
 )
 
 Records = list[dict[str, Any]]
+
+
+class RunInReport(BaseModel):
+    """Where one prediction file comes from, so that anyone can find and repeat the run."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    side: Literal["baseline", "candidate"]
+    run: str
+    label: str | None  # None for runs from before runs had labels
+    group: str | None
+    code: str
+    dirty: bool
+    data: str
+
+
+RunsInReport = list[RunInReport]
 
 
 def load_records(path: Path) -> list[dict[str, Any]]:
@@ -84,21 +112,43 @@ def has_class_labels(records: Sequence[dict[str, Any]]) -> bool:
     return all(type(value) is int and value >= 0 for value in values)
 
 
+def describe_runs(paths: Sequence[Path], side: Literal["baseline", "candidate"]) -> RunsInReport:
+    """Read where each file comes from. Files without a provenance.json are left out."""
+    runs = []
+    for path in paths:
+        provenance = read_provenance(path.parent)
+        if provenance is not None:
+            labels = provenance.get("run") or {}
+            runs.append(
+                RunInReport(
+                    side=side,
+                    run=labels.get("name", path.parent.as_posix()),
+                    label=labels.get("label"),
+                    group=labels.get("group"),
+                    code=code_version(provenance),
+                    dirty=bool((provenance.get("git") or {}).get("dirty")),
+                    data=data_version(provenance),
+                )
+            )
+    return runs
+
+
 def files_by_seed(paths: Sequence[Path], side: str) -> dict[int, Path]:
     """Read the seed of every run. The runs of one side may differ only in their seed."""
     files: dict[int, Path] = {}
     settings: list[dict[str, Any]] = []
     for path in paths:
-        provenance = path.parent / "provenance.json"
-        if not provenance.is_file():
-            raise ValueError(f"cannot pair {path} by seed: {provenance} is missing")
-        config = json.loads(provenance.read_text(encoding="utf-8"))["config"]
-        seed = config["seed"]
+        provenance = read_provenance(path.parent)
+        if provenance is None:
+            raise ValueError(f"cannot pair {path} by seed: it has no provenance.json next to it")
+        seed = provenance["config"]["seed"]
         if seed in files:
-            raise ValueError(f"the {side} has seed {seed} twice: {files[seed]} and {path}")
+            raise ValueError(
+                f"the {side} has seed {seed} twice: {files[seed]} and {path}. "
+                "Pass the files of one set of runs"
+            )
         files[seed] = path
-        ignored = ("seed", "resume", "tracking")
-        settings.append({key: value for key, value in config.items() if key not in ignored})
+        settings.append(settings_of(provenance["config"]))
         first, last = settings[0], settings[-1]
         changed = sorted(key for key in first | last if first.get(key) != last.get(key))
         if changed:
@@ -193,26 +243,37 @@ def compare(
     return results, by_seed
 
 
-def label(paths: Sequence[Path]) -> str:
-    """Name one file, or the folder that several runs share."""
-    return Path(os.path.commonpath(paths)).as_posix()
+def describe_side(paths: Sequence[Path], runs: RunsInReport) -> str:
+    """Name one file, or the group that several runs share."""
+    if len(paths) == 1:
+        return paths[0].as_posix()
+    groups = sorted({run.group for run in runs if run.group})
+    return " and ".join(groups) or Path(os.path.commonpath(paths)).as_posix()
+
+
+def report_name(created_at: datetime, *sides: RunsInReport) -> str:
+    """Name a report after what it compares, such as 20260131-140509_mean-vs-gated."""
+    labels = [{run.label for run in runs} for runs in sides]
+    known = all(len(side) == 1 and None not in side for side in labels)
+    what = "-vs-".join(str(*side) for side in labels) if known else "paired"
+    return f"{created_at:%Y%m%d-%H%M%S}_{what}"
 
 
 def render_report(
     results: Sequence[PairedTestResult],
     adjusted: Sequence[float],
     by_seed: Sequence[SeedSummary],
+    runs: Sequence[RunInReport],
     baseline: str,
     candidate: str,
     created_at: str,
 ) -> str:
-    """Format the results as a Markdown report. The interpretation is left to the author."""
+    """Format the results as a Markdown report. The interpretation goes to the logbook."""
     first = results[0]
     level = f"{100 * (1 - first.alpha):g}%"
     lines = [
         "# Paired comparison",
         "",
-        "- Status: draft",
         f"- Baseline: `{baseline}`",
         f"- Candidate: `{candidate}`",
         f"- Samples: {first.n_samples}, in {first.n_groups} independent groups",
@@ -266,9 +327,21 @@ def render_report(
             notes.append(f"only {count} seeds: use at least {FEW_SEEDS} to compare methods")
     else:
         notes.append(SEED_NOTE)
+    if count := sum(run.dirty for run in runs):
+        notes.append(f"{count} of {len(runs)} runs used uncommitted code, so nobody can repeat it")
+    if len(versions := sorted({run.data for run in runs})) > 1:
+        notes.append(f"the runs used different data: {', '.join(versions)}")
+    # The end of a group stands for its settings, whatever label the author chose.
+    before, after = (
+        {run.group.rsplit("-", 1)[-1] for run in runs if run.side == side and run.group}
+        for side in ("baseline", "candidate")
+    )
+    if before and before == after:
+        notes.append("both sides used the same settings, so only their seeds can differ")
     lines += ["", *(f"- **Note:** {note}." for note in notes)]
-    lines += ["", "## Interpretation", "", "_To be written._"]
-    lines += ["", "## Next steps", "", "_To be written._"]
+    if runs:
+        lines += ["", "## Runs", "", "| Side | Run | Code | Data |", "| --- | --- | --- | --- |"]
+        lines += [f"| {run.side} | `{run.run}` | {run.code} | {run.data} |" for run in runs]
     return "\n".join(lines) + "\n"
 
 
@@ -289,7 +362,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--alpha", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--alternative", choices=["two-sided", "greater"], default="two-sided")
-    parser.add_argument("--out-report", type=Path, help="default: reports/eval/<timestamp>.md")
+    parser.add_argument("--out-report", type=Path, help="default: reports/eval/<name>.md")
     return parser.parse_args(argv)
 
 
@@ -298,19 +371,27 @@ def main() -> None:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8")
     args = parse_args()
+    args.baseline_preds = expand_paths(args.baseline_preds)
+    args.candidate_preds = expand_paths(args.candidate_preds)
     now = datetime.now(UTC)
     seeds, runs = load_pairs(args)
     results, by_seed = compare(runs, seeds, args)
     adjusted = holm_adjust([result.p_value for result in results])
 
-    out = args.out_report or Path("reports/eval") / f"paired_{now:%Y%m%d-%H%M%S}.md"
-    baseline, candidate = label(args.baseline_preds), label(args.candidate_preds)
-    report = render_report(results, adjusted, by_seed, baseline, candidate, now.isoformat())
+    before = describe_runs(args.baseline_preds, "baseline")
+    after = describe_runs(args.candidate_preds, "candidate")
+    out = args.out_report or Path("reports/eval") / f"{report_name(now, before, after)}.md"
+    baseline = describe_side(args.baseline_preds, before)
+    candidate = describe_side(args.candidate_preds, after)
+    report = render_report(
+        results, adjusted, by_seed, [*before, *after], baseline, candidate, now.isoformat()
+    )
     summary = {
         "created_at": now.isoformat(),
         "baseline": baseline,
         "candidate": candidate,
         "group_col": args.group_col,
+        "runs": [run.model_dump(mode="json") for run in (*before, *after)],
         "results": [
             {**result.model_dump(mode="json"), "p_adjusted": p, "is_significant": p < args.alpha}
             for result, p in zip(results, adjusted, strict=True)

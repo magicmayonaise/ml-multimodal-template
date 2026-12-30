@@ -10,6 +10,7 @@ defaults:
   # It loads last: cpu_smoke always limits the steps, even with an experiment.
   - hardware: ???
 
+name: null # your label in the run's name, such as fusion-mean. Default: the experiment
 seed: 42
 determinism: strict # strict | warn | off
 resume: null # path to a checkpoint.pt
@@ -36,8 +37,9 @@ tracking:
 hydra:
   job:
     chdir: false
+  # scripts/train.py builds the folder's name and refuses one that you type.
   run:
-    dir: runs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    dir: runs/${run_name:${name},${hydra:runtime.choices.experiment},${seed},null}
   sweep:
-    dir: runs/multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
-    subdir: ${hydra.job.num}
+    dir: runs
+    subdir: ${run_name:${name},${hydra:runtime.choices.experiment},${seed},${hydra:job.num}}
