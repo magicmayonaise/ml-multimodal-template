@@ -24,7 +24,10 @@ from conftest import CONFIGS, load_config
 from hypothesis import given
 from hypothesis import strategies as st
 
-from {{ package_name }}.training.callbacks import build_callbacks{% if experiment_tracker == 'wandb' %}, require_tracker{% endif %}
+from {{ package_name }}.training.callbacks import {% if experiment_tracker == 'wandb' %}(
+    build_callbacks,
+    require_tracker,
+){% else %}build_callbacks{% endif %}
 from {{ package_name }}.training.loop import run_experiment
 from {{ package_name }}.utils.naming import (
     EXAMPLE,
@@ -111,7 +114,9 @@ def test_the_seeds_of_one_experiment_share_a_group() -> None:
     assert "page:mean-vs-gated" in labels_of("page=mean-vs-gated").tags
     assert labels_of("resume=runs/a/checkpoint.pt").job_type == "resume"
     assert "dirty" in labels_of(folder=EXAMPLE + "-dirty").tags
+    {%- if experiment_tracker == 'wandb' %}
     assert "offline" in labels_of("tracking.enabled=true", "tracking.mode=offline").tags
+    {%- endif %}
     assert "data:multimodal_v1" in labels_of("data=multimodal_v1").tags
 
 
