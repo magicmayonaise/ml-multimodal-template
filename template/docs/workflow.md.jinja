@@ -11,15 +11,16 @@ How to run this project from an idea to a result you can defend. Read [The every
 | [Report the final test result](#report-the-final-test-result) | [I cannot reproduce an old number](#i-cannot-reproduce-an-old-number) | [Take template updates](#take-template-updates) |
 | | [A secret was committed](#a-secret-was-committed) | {% if include_hf_sync %}[Share data on the Hugging Face Hub](#share-data-on-the-hugging-face-hub){% endif %} |
 | | [The result is not significant](#the-result-is-not-significant) | {% if include_edge_deploy %}[Export to an edge device](#export-to-an-edge-device){% endif %} |
+| | [Training asks for a logbook page](#training-asks-for-a-logbook-page) | [Block merges while a check is red](#block-merges-while-a-check-is-red) |
 
-The commands use `hardware=cuda_8gb`. Replace it with your profile: `mps`, `cloud_gpu`, or `cpu_smoke` for a two-step trial.
+The commands use `hardware=cuda_8gb`. Replace it with your profile: `mps`, `cloud_gpu`, or `cpu_smoke` for a two-step trial, which needs no `page=`.
 
 ## Which file do I open?
 
 | I want to change | Open | Then run |
 | --- | --- | --- |
 | The question or the plan | `specs/INTENT.md`, `specs/SPEC.md`, `specs/PLAN.md` | Commit it before you train |
-| One experiment | A copy of `configs/experiment/exp_001_baseline.yaml` | `scripts/train.py` with `hardware=cuda_8gb experiment=<name>` |
+| One experiment | A copy of `configs/experiment/exp_001_baseline.yaml` | `scripts/train.py` with `hardware=cuda_8gb experiment=<name> page=<label>` |
 | The record of an experiment | Its page in `reports/logbook/` | `just logbook`, then commit it |
 | A setting, or add a new one | `configs/train.yaml`, and its class in `src/{{ package_name }}/contracts.py` | `just ci` |
 | The dataset | [Bring in a real dataset](#bring-in-a-real-dataset) | `scripts/train.py` with `hardware=cpu_smoke data=<name>` |
@@ -48,15 +49,16 @@ start in UTC    label       platform seed commit
 
 - **One name:** the folder in `runs/`{% if experiment_tracker == 'wandb' %}, the Weights & Biases run{% elif experiment_tracker == 'mlflow' %}, the MLflow run{% endif %}, the reports and the logbook all use it. Training refuses a folder that you type, and never overwrites a finished run.
 - **Labels:** every run also gets a group, a job type and tags, saved in `provenance.json`{% if experiment_tracker != 'local' %} and sent to the tracker{% endif %}. The group is the label and a short code for the settings, so the seeds of one experiment share a group.
-- **Logbook:** `reports/logbook/` has one page per experiment: question, prediction, runs, result, decision. A test fails if a page has runs without a question, a result without runs, or a decision without a result.
+- **Logbook:** `reports/logbook/` has one page per experiment: question, prediction, runs, result, decision. Every commit and CI check that no page has runs without a question, a result without runs, or a decision without a result.
+- **Page of a run:** `page=<label>` says which experiment a run belongs to. Training starts only if the question and the prediction of that page are committed and it has no decision yet. One page covers every run of its experiment, whatever their `name`. Only a trial of up to two steps needs no page, and `just logbook add` does not take a trial.
 - **Check:** `just layout` finds runs that were renamed or moved, and pages that skip a step. `just ci` runs it too. It leaves runs from before they had names alone.
 
 One experiment, from the question to the decision:
 
 1. Start a page: `just logbook new fusion-mean-vs-gated`.
 2. Open the page. Write the question, and the prediction with the result that would prove you wrong.
-3. Commit the page, so that the prediction is older than the result.
-4. Train every seed: [Compare two methods over 5 seeds](#compare-two-methods-over-5-seeds).
+3. Commit the page. Training checks this, because the commit proves that the prediction is older than the result.
+4. Train every seed with `page=fusion-mean-vs-gated`: [Compare two methods over 5 seeds](#compare-two-methods-over-5-seeds).
 5. Write the runs into the page: `just logbook add fusion-mean-vs-gated runs/*_fusion-mean_* runs/*_fusion-gated_*`.
 6. Write the result and the decision, and commit the page with the report.
 
@@ -88,10 +90,10 @@ flowchart LR
 ```
 
 1. **Branch.** One question, one branch, one pull request. Start from the newest `main`: `git switch main`, `git pull`, then `git switch -c 12-audio-encoder`.
-2. **Frame.** Write the question in `specs/INTENT.md`, the requirements in `specs/SPEC.md` and the steps in `specs/PLAN.md`. Open one GitHub issue per step. Start a page for each experiment with `just logbook new <label>`, and write down what result would prove you wrong before you see any result.
+2. **Frame.** Write the question in `specs/INTENT.md`, the requirements in `specs/SPEC.md` and the steps in `specs/PLAN.md`. Open one GitHub issue per step. Start a page for each experiment with `just logbook new <label>`, and write down what result would prove you wrong. Training refuses to start before that is committed.
 3. **Test first.** Write a test that fails, make it pass, then tidy up.
 4. **Check.** `just fix`, then `just ci`. CI also scans the git history for keys{% if include_curator %} and runs `just test-curation`{% endif %}.
-5. **Commit, then train.** Every run records the git commit. With uncommitted or untracked files it also records `"dirty": true`, and nobody can rebuild that code. A new report in `reports/` counts too, so commit it before the next run.
+5. **Commit, then train.** Pass `page=<label>` to every run of the experiment. Every run records the git commit. With uncommitted or untracked files it also records `"dirty": true`, and nobody can rebuild that code. A new report in `reports/` counts too, so commit it before the next run.
 6. **Evaluate on `val`.** Compare with the trivial baseline first, then with your best model so far. Leave the test split alone.
 7. **Record.** Write the runs into the logbook page with `just logbook add`, then the result and the decision, also when the answer is no. Decisions that should last go to `docs/adr/`. Do this on the same branch, so the result and the code are merged together.
 8. **Review and merge.** Open a draft pull request early, and go through `REVIEW.md` before you ask for a review. When every check has passed, merge with `gh pr merge --merge --delete-branch`.
@@ -159,8 +161,8 @@ uv run python scripts/train.py hardware=cpu_smoke data=my_dataset
 Start a page with `just logbook new mean-vs-trivial`, write the question and the prediction, and commit it. Then train both sides and compare them:
 
 ```bash
-uv run python scripts/train.py hardware=cuda_8gb experiment=exp_000_trivial
-uv run python scripts/train.py hardware=cuda_8gb experiment=exp_001_baseline
+uv run python scripts/train.py hardware=cuda_8gb page=mean-vs-trivial experiment=exp_000_trivial
+uv run python scripts/train.py hardware=cuda_8gb page=mean-vs-trivial experiment=exp_001_baseline
 just evaluate --group-col group_id \
   --baseline-preds runs/*_exp000-trivial_*/predictions_val.jsonl \
   --candidate-preds runs/*_exp001-baseline_*/predictions_val.jsonl
@@ -184,19 +186,19 @@ Then open the report in `reports/eval/`. It holds only numbers. Write the runs i
 
 **Situation:** you want to claim that gated fusion is better than mean fusion. One run of each only compares two checkpoints.
 
-1. Start a page with `just logbook new fusion-mean-vs-gated`. Write the question, the metric, the seeds and your prediction before you start, and **commit** it. With an uncommitted page, every run is marked `-dirty`.
+1. Start a page with `just logbook new fusion-mean-vs-gated`. Write the question, the metric, the seeds and your prediction before you start, and **commit** it. Training refuses to start without that commit.
 2. Change **one** thing, and train both sides with the same seeds:
 
 ```bash
-uv run python scripts/train.py -m hardware=cuda_8gb name=fusion-mean model.fusion=mean seed=1,2,3,4,5
-uv run python scripts/train.py -m hardware=cuda_8gb name=fusion-gated model.fusion=gated seed=1,2,3,4,5
+uv run python scripts/train.py -m hardware=cuda_8gb page=fusion-mean-vs-gated name=fusion-mean model.fusion=mean seed=1,2,3,4,5
+uv run python scripts/train.py -m hardware=cuda_8gb page=fusion-mean-vs-gated name=fusion-gated model.fusion=gated seed=1,2,3,4,5
 just evaluate --group-col group_id \
   --baseline-preds runs/*_fusion-mean_*/predictions_val.jsonl \
   --candidate-preds runs/*_fusion-gated_*/predictions_val.jsonl
 just logbook add fusion-mean-vs-gated runs/*_fusion-mean_* runs/*_fusion-gated_*
 ```
 
-   `-m` starts one run per seed. It has to come before the other options. `name` is your label, and it finds the runs of each side again.
+   `-m` starts one run per seed. It has to come before the other options. `page` is the same for both sides. `name` is your label for one side, and it finds its runs again. The page is checked once per sweep, so you can edit it while the sweep runs.
 
 3. Read both tables. They answer different questions:
 
@@ -246,6 +248,7 @@ Find the job that failed: `gh pr checks`, then `gh run view --log-failed`.
 | `uv sync --locked` fails | `uv.lock` is missing or older than `pyproject.toml` | `uv lock`, then commit `uv.lock` |
 | `ruff` | The commit skipped the hooks | `just fix`, then `just check` |
 | `ty` | A value has the wrong type. The commit hooks do not check types | Correct the line that it names, then `just check` |
+| `test_logbook` or `layout` | A page skips a step, and the commit skipped the hooks | `just logbook check` names the page. Write the missing section, or ask its author |
 | `lint-imports` | A layer imports from a layer above it, or a new module is not listed | Move the code, or add the module to `pyproject.toml` |
 | A test fails only in CI | Something depends on your machine: a file, a GPU, an order | Reproduce it in a fresh clone with `just setup` and `just ci` |
 | `secrets` | A key is in the git history | [A secret was committed](#a-secret-was-committed) |
@@ -286,17 +289,19 @@ If your machine says `No module named 'torch'`, a bare `uv sync` removed it. Run
 **Interrupted:** repeat the same command and add the checkpoint. The original options are in the run folder, in `.hydra/overrides.yaml`.
 
 ```bash
-uv run python scripts/train.py hardware=cuda_8gb data=my_dataset \
+uv run python scripts/train.py hardware=cuda_8gb data=my_dataset page=mean-vs-trivial \
   resume=runs/20260131-140509_adhoc_local_s42_1a2b3c4/checkpoint.pt
 ```
 
-The result goes to a new run folder with a new name, and its job type is `resume`. Resume a seed sweep one seed at a time, without `-m`. The run stops if a training option such as the learning rate changed. It does **not** notice a different batch size or dataset, so keep those the same yourself.
+The result goes to a new run folder with a new name, and its job type is `resume`. It belongs to the same experiment, so pass the same `page`. Resume a seed sweep one seed at a time, without `-m`. The run stops if a training option such as the learning rate changed. It does **not** notice a different batch size or dataset, so keep those the same yourself.
 
 **Out of memory:** halve the batch and double the accumulation. The effective batch size stays the same:
 
 ```bash
-uv run python scripts/train.py hardware=cuda_8gb hardware.batch_size=8 hardware.grad_accum_steps=8
+uv run python scripts/train.py hardware=cuda_8gb page=mean-vs-trivial hardware.batch_size=8 hardware.grad_accum_steps=8
 ```
+
+To see whether a setting fits into memory, add `train.max_steps=2` and leave `page` out: that is a trial.
 
 Start this run from the beginning: a checkpoint does not accept another accumulation. Use the same setting for every run you compare.
 
@@ -321,10 +326,10 @@ Rebuild the old state next to your work, without touching it:
 git worktree add ../repro 1a2b3c4     # the commit from provenance.json
 cd ../repro
 uv sync --locked --extra cuda --group dev     # or `--extra cpu`
-uv run python scripts/train.py hardware=cuda_8gb data=my_dataset data.root=/path/to/project/data/curated
+uv run python scripts/train.py hardware=cuda_8gb page=mean-vs-trivial data=my_dataset data.root=/path/to/project/data/curated
 ```
 
-Take the options from `.hydra/overrides.yaml` of the old run. Do not run `just setup` here: it would point the commit hooks of your main folder at this copy. If git does not know the commit, its branch was squashed: `git fetch origin pull/12/head` brings it back from the pull request.
+Take the options from `.hydra/overrides.yaml` of the old run, including `page`: in the old commit, the page has a prediction and no decision yet. Leave `page` out if the old run had none. Do not run `just setup` here: it would point the commit hooks of your main folder at this copy. If git does not know the commit, its branch was squashed: `git fetch origin pull/12/head` brings it back from the pull request.
 
 > **Warning:** `git worktree remove ../repro` deletes the copy and every run inside it without asking, because git ignores `runs/`. Copy the run you want to keep first.
 
@@ -367,6 +372,22 @@ Write the logbook page either way, and commit it. A clear negative result saves 
 
 **Common mistake:** trying metrics until one is significant. The report corrects for the metrics in the file, not for the ones you tried and dropped.
 
+### Training asks for a logbook page
+
+**Situation:** `scripts/train.py` stops before it creates a folder.
+
+| The message says | Meaning | Fix |
+| --- | --- | --- |
+| `needs a logbook page` | The run has more than two steps and no `page=` | Add `page=<label>`, or start a page with `just logbook new <label>` |
+| `no logbook page has the label` | The label has a typo, or the page is on another branch | `just logbook` lists the pages |
+| `write the question` or `write the prediction` | That section is still empty | Write it, then commit the page |
+| `commit the question and the prediction` | They are not in the last commit, or changed since | Commit the page, then train |
+| `already has a decision` | The experiment is over | Start a page for the next question |
+
+A coding agent that gets one of these messages has to ask you for the question and the prediction. It may not write them for you.
+
+**Common mistake:** changing a prediction after the first result, and committing it. Training cannot see that, but `git log -p` on the page can. Write what surprised you under Result instead.
+
 ## Teamwork and upkeep
 
 ### Review a pull request
@@ -378,12 +399,30 @@ just ci
 
 1. Read the issue first, then the tests, then the code.
 2. Go through `REVIEW.md`. Spend most of the time on `group_id`, splits and claims, because CI cannot judge those.
-3. For a result, read its page in `reports/logbook/` and the Runs table of the report: no uncommitted changes, the same data on both sides, and a prediction that was committed before the runs.
+3. For a result, read its page in `reports/logbook/` and the Runs table of the report: no uncommitted changes, the same data on both sides, and no `trained for` another page that you cannot explain. `git log -p` on the page shows whether the prediction changed after the first run.
 4. Say which comments have to be fixed and which are only ideas.
 
 **Done when:** you could explain the change to someone else.
 
 **Common mistake:** approving because CI is green. CI checks the code, not the conclusion.
+
+### Block merges while a check is red
+
+**Situation:** CI is red, and GitHub still lets you or an agent merge. Only a rule on GitHub changes that. Private repositories need GitHub Pro, Team or Enterprise for it, and public ones do not.
+
+1. Open one pull request and let CI pass. GitHub offers only checks that passed here in the last seven days.
+2. On GitHub, open **Settings**, find **Rulesets** in the left sidebar, then choose **New ruleset** and **New branch ruleset**.
+3. Name it `main`, and set **Enforcement status** to **Active**. Leave the bypass list empty.
+4. Under **Target branches**, add **Include default branch**.
+5. Select **Require a pull request before merging**, with 0 required approvals if you work alone.
+6. Select **Require status checks to pass**, and add `test` and `secrets` with GitHub Actions as their source.
+7. Leave **Restrict deletions** and **Block force pushes** selected, and click **Create**.
+
+**Done when:** a pull request with a failing test shows a merge button that you cannot use.
+
+**Common mistake:** renaming a job in `.github/workflows/ci.yml`. The rule then waits forever for the old name, so change both.
+
+An owner of the repository can still switch the rule off, and so can an agent that has the owner's login.
 
 ### Hand over unfinished work
 
@@ -509,7 +548,7 @@ Commit the result, including `.copier-answers.yml` and `uv.lock`, as its own pul
 
 **Before a run**
 
-- [ ] The question, the metric and the prediction are on a logbook page, and the page is committed
+- [ ] The question, the metric and the prediction are on a logbook page, the page is committed, and every run gets its `page=`
 - [ ] `just ci` is green, and `git status` is clean
 - [ ] Both sides of the comparison differ in one thing
 

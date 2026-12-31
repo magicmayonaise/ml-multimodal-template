@@ -97,11 +97,12 @@ def labels_of(*overrides: str, folder: str = EXAMPLE) -> Any:
 
 def test_the_seeds_of_one_experiment_share_a_group() -> None:
     first = labels_of("seed=1")
-    assert labels_of("seed=2", "name=other", "tracking.enabled=true").group == first.group
+    assert labels_of("seed=2", "name=other", "page=a", "tracking.enabled=true").group == first.group
     assert labels_of("seed=1", "train.learning_rate=0.5").group != first.group
     assert first.group.startswith("fusion-mean-")
     assert first.job_type == "train"
-    assert first.tags == ("local", "data:synthetic")
+    assert first.tags == ("local", "data:synthetic", "no-page")
+    assert "page:mean-vs-gated" in labels_of("page=mean-vs-gated").tags
     assert labels_of("resume=runs/a/checkpoint.pt").job_type == "resume"
     assert "dirty" in labels_of(folder=EXAMPLE + "-dirty").tags
     assert "data:multimodal_v1" in labels_of("data=multimodal_v1").tags
@@ -125,9 +126,12 @@ def test_a_finished_run_is_never_overwritten(tmp_path: Path) -> None:
         (["hydra.run.dir=runs/smoke/a", "hardware=mps"], "gets its name from the code"),
         (["name=Fusion_Mean", "hardware=cpu_smoke"], "cannot be a label"),
         (["name=2026", "hardware=cpu_smoke"], "cannot be a label"),
+        (["page=2026", "hardware=cpu_smoke"], "cannot be a label"),
+        (["page=lost", "hardware=cpu_smoke"], "just logbook new lost"),
+        (["hardware=cpu_smoke", "train.max_steps=3"], "needs a logbook page"),
     ],
 )
-def test_typed_names_that_do_not_fit_are_refused(
+def test_runs_that_break_a_rule_are_refused(
     tmp_path: Path, arguments: list[str], message: str
 ) -> None:
     done = subprocess.run(

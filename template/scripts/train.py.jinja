@@ -2,9 +2,12 @@
 """Train one configuration.
 
 python scripts/train.py hardware=cpu_smoke data=dev_tiny
-python scripts/train.py hardware=cuda_8gb experiment=exp_001_baseline
-python scripts/train.py -m hardware=cuda_8gb name=fusion-mean model.fusion=mean seed=1,2,3,4,5
-python scripts/train.py hardware=mps resume=runs/<run>/checkpoint.pt
+python scripts/train.py hardware=cuda_8gb experiment=exp_001_baseline page=<label>
+python scripts/train.py -m hardware=cuda_8gb page=<label> name=fusion-mean seed=1,2,3,4,5
+python scripts/train.py hardware=mps page=<label> resume=runs/<run>/checkpoint.pt
+
+`page` is the logbook page of the experiment. Its question and prediction have to be
+committed before the first run. Only a trial of up to two steps needs no page.
 
 The result goes to runs/<run>/. The name of the run is built here, from the start time, your
 label, the platform, the seed and the commit. See utils/naming.py.
@@ -13,6 +16,7 @@ label, the platform, the seed and the commit. See utils/naming.py.
 import re
 import sys
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 
 import hydra
@@ -20,6 +24,7 @@ from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf
 
 from {{ package_name }}.contracts import RunConfig
+from {{ package_name }}.eval.logbook import LOGBOOK, require_page
 from {{ package_name }}.training.loop import run_experiment
 from {{ package_name }}.utils.naming import (
     SCRATCH,
@@ -27,13 +32,42 @@ from {{ package_name }}.utils.naming import (
     choose_label,
     detect_platform,
 )
-from {{ package_name }}.utils.reproducibility import git_state
+from {{ package_name }}.utils.reproducibility import git_state, read_committed
 
 SCRATCH_DIR = Path("runs") / SCRATCH
+TRIAL_STEPS = 2  # enough to see that a configuration runs, and too few for a result
 
 
-def build_run_name(name: str | None, experiment: str | None, seed: int, job: int | None) -> str:
-    """Name the folder of a run. configs/train.yaml calls this as ${run_name:...}."""
+@cache
+def check_page(page: str | None, max_steps: int) -> None:
+    """Stop a run whose experiment has no question or no prediction in the logbook.
+
+    The other jobs of a sweep reuse the first answer, so nobody can break a sweep that is
+    running by editing the page.
+    """
+    if page is not None:
+        require_page(LOGBOOK, page, read_committed)
+    elif not (isinstance(max_steps, int) and max_steps <= TRIAL_STEPS):
+        raise ValueError(
+            f"a run of more than {TRIAL_STEPS} steps needs a logbook page. Start one with "
+            "`just logbook new <label>`, write the question and the prediction, commit it, "
+            "and train with page=<label>"
+        )
+
+
+def build_run_name(
+    name: str | None,
+    experiment: str | None,
+    seed: int,
+    job: int | None,
+    page: str | None,
+    max_steps: int,
+) -> str:
+    """Name the folder of a run. configs/train.yaml calls this as ${run_name:...}.
+
+    Hydra calls it before it creates the folder, so a refused run leaves nothing behind.
+    """
+    check_page(page, max_steps)
     git = git_state()
     commit = git["commit"]
     return str(
@@ -78,6 +112,7 @@ def main(cfg: DictConfig) -> None:
     # Check the whole config first, before any data, model or GPU work.
     raw = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
     config = RunConfig.model_validate(raw)
+    check_page(config.page, config.train.max_steps)  # a typed scratch folder skips the resolver
     run_dir = Path(HydraConfig.get().runtime.output_dir)
     is_scratch = check_run_dir(run_dir, config.seed)
     for key, value in run_experiment(config, run_dir, overwrite=is_scratch).items():

@@ -115,6 +115,7 @@ class RunConfig(_Contract):
     """Everything `scripts/train.py` accepts."""
 
     name: Label | None = None  # part of the run's name; the default is the experiment
+    page: Label | None = None  # the logbook page of the experiment; only a trial has none
     seed: NonNegativeInt
     determinism: Determinism
     resume: str | None = None

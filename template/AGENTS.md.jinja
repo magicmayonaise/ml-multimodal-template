@@ -40,7 +40,8 @@ Run `just test-gpu` as well if you change the training loop and a GPU is availab
 - **Configuration:** a new option needs a field in `RunConfig` in `contracts.py`. Unknown keys are errors.
 - **Data licenses:** a new dataset needs an entry in `data/manifests/licenses.yaml`. Copy the clause from the real license.
 - **Runs:** the code names every run. Add your own words with `name=<label>`. Never set `hydra.run.dir` or `hydra.sweep.dir`, and never rename or move a folder in `runs/`.
-- **Logbook:** start a page with `just logbook new <label>` before the first run of an experiment. Do not invent a question, a prediction or a decision for its author: ask.
+- **Logbook:** start a page with `just logbook new <label>` before the first run of an experiment, commit it with a question and a prediction, and pass `page=<label>` to every run. Training refuses to start otherwise. Do not invent a question, a prediction or a decision for its author: ask.
+- **No way around the logbook:** a run without a page is a trial of up to two steps, never a result. Do not raise that limit, call `run_experiment` from your own script, borrow the page of another experiment, change a prediction after the first run, or commit with `--no-verify`.
 - **Checks:** fix the code when a check fails. Do not loosen a test or add an ignore without asking.
 - **Determinism:** seed through `seed_everything`, and pass a `torch.Generator` to any new random operation.
 - **Missing modalities:** every encoder takes a mask and returns zeros where it is False. Test new encoders with a modality fully masked.

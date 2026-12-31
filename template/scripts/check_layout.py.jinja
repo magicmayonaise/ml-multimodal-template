@@ -7,12 +7,12 @@ python scripts/check_layout.py
 import sys
 from pathlib import Path
 
-from {{ package_name }}.eval.logbook import check_logbook
+from {{ package_name }}.eval.logbook import LOGBOOK, check_logbook
 from {{ package_name }}.utils.naming import check_runs
 
 
 def main() -> None:
-    problems = [*check_runs(Path("runs")), *check_logbook(Path("reports/logbook"))]
+    problems = [*check_runs(Path("runs")), *check_logbook(LOGBOOK)]
     for problem in problems:
         print(problem)
     if problems:

@@ -3,14 +3,15 @@
 
 A page is a Markdown file in reports/logbook/. The order of its sections is the rule:
 no runs before the question and the prediction, no result without runs, and no decision
-without a result. tests/test_logbook.py checks every page, so CI does too.
+without a result. scripts/train.py asks for a page before it trains, and every commit and CI
+check all pages.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Self
@@ -25,6 +26,7 @@ from {{ package_name }}.utils.naming import (
     read_provenance,
 )
 
+LOGBOOK = Path("reports/logbook")
 PROMPTS = {
     "Question": "what do you want to know? One question.",
     "Prediction": "what do you expect, and which result would prove you wrong?",
@@ -79,7 +81,12 @@ class Page(BaseModel):
 
 def read_page(path: Path) -> Page:
     """Read a page. Raise ValueError if a section is missing or was filled in too early."""
-    parts = _HEADING.split(path.read_text(encoding="utf-8"))
+    return parse_page(path.read_text(encoding="utf-8"))
+
+
+def parse_page(text: str) -> Page:
+    """Read the text of a page, with the same errors as `read_page`."""
+    parts = _HEADING.split(text)
     names, texts = parts[1::2], parts[2::2]
     if names != list(PROMPTS):
         raise ValueError(f"it needs these sections, once and in this order: {', '.join(PROMPTS)}")
@@ -106,6 +113,37 @@ def new_page(folder: Path, label: str, today: datetime) -> Path:
     return path
 
 
+def require_page(folder: Path, label: str, read_committed: Callable[[Path], str | None]) -> Path:
+    """Return the page of an experiment that may start, or raise with what is missing.
+
+    The question and the prediction have to be in the last commit, so that anyone can see
+    that they are older than the result. `read_committed` returns a file of that commit, or
+    None if there is no git to ask, such as in a folder that was uploaded to a notebook.
+    """
+    path = find_page(folder, label)
+    if path is None:
+        raise ValueError(f"no logbook page has the label {label}: just logbook new {label}")
+    name = path.as_posix()
+    try:
+        page = read_page(path)
+    except ValueError as error:
+        raise ValueError(f"{name}: {explain(error)}") from None
+    if not (page.question and page.prediction):
+        raise ValueError(f"{page.next_step} in {name}, commit it, and then train")
+    if page.decision:
+        raise ValueError(
+            f"{name} already has a decision, so its experiment is over. Start a new page for the "
+            "next question: just logbook new <label>"
+        )
+    text = read_committed(path)
+    if text is not None and _expectation(text) != (page.question, page.prediction):
+        raise ValueError(
+            f"commit the question and the prediction in {name} before you train. "
+            "The commit proves that they are older than the result"
+        )
+    return path
+
+
 def add_runs(folder: Path, label: str, runs: Sequence[Path]) -> tuple[Path, int]:
     """Write finished runs into a page. Return the page and how many runs were new to it."""
     path = find_page(folder, label)
@@ -114,7 +152,8 @@ def add_runs(folder: Path, label: str, runs: Sequence[Path]) -> tuple[Path, int]
     page = read_page(path)
     if not (page.question and page.prediction):
         raise ValueError(f"write the question and the prediction in {path.as_posix()} first")
-    rows = [row for row in dict.fromkeys(map(_row, runs)) if _ROW.findall(row)[0] not in page.runs]
+    new = dict.fromkeys(_row(run, label) for run in runs)
+    rows = [row for row in new if _ROW.findall(row)[0] not in page.runs]
     text = path.read_text(encoding="utf-8")
     end = next(match.start() for match in _HEADING.finditer(text) if match[1] == "Result")
     body = "\n".join([text[:end].rstrip(), *rows])
@@ -148,7 +187,16 @@ def explain(error: ValueError) -> str:
     return str(error)
 
 
-def _row(run_dir: Path) -> str:
+def _expectation(text: str) -> tuple[str, str] | None:
+    """Return the question and the prediction of a page, or None if it cannot be read."""
+    try:
+        page = parse_page(text)
+    except ValueError:
+        return None
+    return page.question, page.prediction
+
+
+def _row(run_dir: Path, label: str) -> str:
     """Format one run. Its name holds the seed and the commit, so they get no columns."""
     provenance = read_provenance(run_dir)
     if provenance is None:
@@ -157,6 +205,12 @@ def _row(run_dir: Path) -> str:
     if not labels:
         raise ValueError(f"{run_dir.as_posix()} was made before runs had names. Train it again")
     RunName.parse(labels["name"])
+    page = provenance["config"].get("page", label)  # older runs did not record a page
+    if page is None:
+        raise ValueError(
+            f"{run_dir.as_posix()} was a trial without a page. Leave it out, or train it again "
+            f"with page={label}"
+        )
     summary = run_dir / "summary.json"
     if not summary.is_file():
         raise ValueError(f"{run_dir.as_posix()} did not finish")
@@ -166,5 +220,12 @@ def _row(run_dir: Path) -> str:
         for name, value in values.items()
         if name.startswith("val_") and isinstance(value, float)
     ]
-    cells = (f"`{labels['name']}`", labels["group"], data_version(provenance), ", ".join(scores))
+    # A reused baseline is fine, but the reader has to see that its prediction was another one.
+    origin = "" if page == label else f" (trained for {page})"
+    cells = (
+        f"`{labels['name']}`",
+        labels["group"],
+        data_version(provenance),
+        ", ".join(scores) + origin,
+    )
     return f"| {' | '.join(cells)} |"

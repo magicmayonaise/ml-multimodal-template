@@ -68,11 +68,12 @@ Each practice has one place that enforces it:
 | One name everywhere | `scripts/train.py` builds the folder's name with a resolver that Hydra calls, and refuses a typed one. `RunName`, a Pydantic model in `utils/naming.py`, defines the format |
 | Nothing is overwritten | `run_experiment` stops if the folder already holds a run. Only `runs/smoke/` is reused |
 | Everything to repeat a run | `capture_provenance` saves the config, seed, commit, `uv.lock` checksum and manifest checksum before training starts |
-| Seeds belong together | The group is a checksum of all settings except `name`, `seed`, `resume` and `tracking`. `scripts/evaluate.py` uses the same list to pair runs |
+| Seeds belong together | The group is a checksum of all settings except `name`, `page`, `seed`, `resume` and `tracking`. `scripts/evaluate.py` uses the same list to pair runs |
 | Labels for sorting | `label_run` creates them, and `training/callbacks.py` hands them to the tracker |
-| A record per experiment | `Page`, a Pydantic model in `eval/logbook.py`, checks the order of the sections. `tests/test_logbook.py` runs it on every page |
+| A record per experiment | `Page`, a Pydantic model in `eval/logbook.py`, checks the order of the sections. A commit hook and `tests/test_logbook.py` run it on every page |
+| A prediction before the result | `scripts/train.py` calls `require_page` before Hydra creates the folder. It compares the page with the last commit. Without git it can only read the page. Runs of up to 2 steps are trials, and `just logbook add` refuses them |
 
-Three things stay with people: whether the text of a page is true, whether the prediction was committed before the runs, and whether five seeds were enough. The report adds a note for uncommitted code, different data and too few seeds.
+Three things stay with people: whether the text of a page is true and was written by its author, whether the prediction was changed after the first run, and whether five seeds were enough. Code that calls `run_experiment` directly also skips the page, and `git commit --no-verify` skips the hook, but not CI. The report adds a note for uncommitted code, different data and too few seeds.
 
 ## Reproducibility
 

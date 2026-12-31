@@ -75,7 +75,7 @@ predict *ARGS: _env
 evaluate *ARGS: _env
     uv run python scripts/evaluate.py {% raw %}{{ ARGS }}{% endraw %}
 
-# List the logbook, start a page with `new <label>`, or write runs into it with `add <label> <runs>`
+# List the logbook, or use `new <label>`, `add <label> <runs>` or `check`
 logbook *ARGS: _env
     uv run python scripts/logbook.py {% raw %}{{ ARGS }}{% endraw %}
 {% if include_curator %}

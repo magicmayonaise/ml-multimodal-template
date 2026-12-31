@@ -4,6 +4,7 @@
 python scripts/logbook.py                             # every page and its next step
 python scripts/logbook.py new fusion-mean-vs-gated    # before the first run
 python scripts/logbook.py add fusion-mean-vs-gated "runs/*_fusion-mean_*"
+python scripts/logbook.py check                       # at every commit
 """
 
 import argparse
@@ -12,14 +13,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from {{ package_name }}.eval.logbook import (
+    LOGBOOK,
     add_runs,
+    check_logbook,
     explain,
     new_page,
     read_page,
 )
 from {{ package_name }}.utils.naming import expand_paths
-
-LOGBOOK = Path("reports/logbook")
 
 
 def list_pages() -> None:
@@ -34,6 +35,15 @@ def list_pages() -> None:
             print(f"{path.as_posix()}: {explain(error)}")
 
 
+def check_pages() -> None:
+    problems = check_logbook(LOGBOOK)
+    for problem in problems:
+        print(problem)
+    if problems:
+        sys.exit(f"{len(problems)} problem(s) in {LOGBOOK.as_posix()}/")
+    print("Every logbook page is in order")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Keep one page per experiment.")
     commands = parser.add_subparsers(dest="command")
@@ -42,14 +52,18 @@ def main() -> None:
     add = commands.add_parser("add", help="write finished runs into a page")
     add.add_argument("label")
     add.add_argument("runs", type=Path, nargs="+", metavar="RUN", help="its folder; * works")
+    commands.add_parser("check", help="find pages that skip a step")
     args = parser.parse_args()
     try:
         if args.command == "new":
             path = new_page(LOGBOOK, args.label, datetime.now(UTC))
-            print(f"Wrote {path.as_posix()}. Write the question and the prediction, then commit it")
+            print(f"Wrote {path.as_posix()}. Write the question and the prediction, and commit it")
+            print(f"Then train with page={args.label}")
         elif args.command == "add":
             path, count = add_runs(LOGBOOK, args.label, expand_paths(args.runs))
             print(f"Added {count} run(s) to {path.as_posix()}")
+        elif args.command == "check":
+            check_pages()
         else:
             list_pages()
     except ValueError as error:
