@@ -87,7 +87,7 @@ Compare every model with the trivial baseline first: `experiment=exp_000_trivial
 To claim that a method is better, compare at least 5 seeds. Pass one file per seed on each side, and the report adds a table on how much the difference varies between seeds. Score the held-out test data once, at the very end:
 
 ```bash
-just predict --run runs/<run> --split test
+just predict --run runs/20260131-140509_fusion-mean_local_s42_1a2b3c4 --split test
 ```
 
 [docs/workflow.md](docs/workflow.md) shows both from start to finish.
@@ -96,8 +96,8 @@ just predict --run runs/<run> --split test
 
 1. {% if include_curator %}Run `just curate`, or write{% else %}Write{% endif %} Parquet or WebDataset shards to `data/curated/`, in the layout of `write_parquet_shard` in `src/{{ package_name }}/data/datasets.py`. Every sample needs a `group_id`: the person, document, session or video it comes from. If your samples are independent, repeat the `sample_id`.
 2. Commit a manifest to `data/manifests/`. It lists every shard with its SHA-256. Record the license in `data/manifests/licenses.yaml`.
-3. Copy `configs/data/multimodal_v1.yaml` to a file with the name of your dataset, and set the manifest, `modality_dims` and `num_classes`. Do not reuse `multimodal_v1`: its license entry already allows training.
-4. Train with `data=<your-dataset>`. The run stops if a shard is missing or changed, if a group is in two splits, or if the license does not allow training.
+3. Copy `configs/data/multimodal_v1.yaml` to a file with the name of your dataset, such as `my_dataset.yaml`, and set the manifest, `modality_dims` and `num_classes`. Do not reuse `multimodal_v1`: its license entry already allows training.
+4. Train with `data=my_dataset`. The run stops if a shard is missing, if a training or validation shard changed, if a group is in two splits, or if the license does not allow training. `just predict --split test` stops if a test shard changed.
 {% if include_hf_sync %}
 To share shards through the Hugging Face Hub, see `scripts/sync_hf.py`. Uploads are private unless you change `configs/storage/hf_hub.yaml`.
 {% endif %}
