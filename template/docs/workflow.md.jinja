@@ -217,7 +217,7 @@ just evaluate --group-col group_id \
 just logbook add fusion-mean-vs-gated runs/*_fusion-mean_* runs/*_fusion-gated_*
 ```
 
-   `-m` starts one run per seed. It has to come before the other options. `page` is the same for both sides. `name` is your label for one side, and it finds its runs again. The page is checked once per sweep, so you can edit it while the sweep runs.
+   `-m` starts one run per seed. It has to come before the other options. `page` is the same for both sides. `name` is your label for one side, and it finds its runs again. Change no file until both sweeps have ended, not even the page: every run that starts after a change gets `-dirty` in its name.
 
 3. Read both tables. They answer different questions:
 
