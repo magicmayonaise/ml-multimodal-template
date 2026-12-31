@@ -143,11 +143,11 @@ gh pr create --draft --fill
 4. **Write the shards** to `data/curated/` with `write_parquet_shard` from `src/{{ package_name }}/data/datasets.py`. Put whole groups in one split, for example by a hash of the `group_id`.
 5. **Write the manifest** to `data/manifests/` with `DatasetManifest.save`, with the SHA-256 of every shard.
 {%- endif %}
-6. **Point the config at it.** Copy `configs/data/multimodal_v1.yaml` to a file with the name of your dataset, and set the manifest, `modality_dims` and `num_classes`. Use the same name in the manifest and the license entry. Do not reuse `multimodal_v1`: its license entry already allows training, so your data would pass the license check without anyone reading its license.
+6. **Point the config at it.** Copy `configs/data/multimodal_v1.yaml` to `configs/data/my_dataset.yaml`, with the name of your dataset instead of `my_dataset`, and set the manifest, `modality_dims` and `num_classes`. Use the same name in the manifest and the license entry. Do not reuse `multimodal_v1`: its license entry already allows training, so your data would pass the license check without anyone reading its license.
 7. **Try it on two steps**, then commit the manifest, the license entry and the config:
 
 ```bash
-uv run python scripts/train.py hardware=cpu_smoke data=<your-dataset>
+uv run python scripts/train.py hardware=cpu_smoke data=my_dataset
 ```
 
 **Done when:** the two-step run finishes. It has then checked the license, the checksums of the training and validation shards, and leakage between splits by ID, group and content. It does not notice an ID that repeats inside one split.
@@ -170,7 +170,7 @@ just evaluate --group-col group_id \
 
 The `*` stands for the parts of the name that differ from run to run. If you trained the same experiment twice, the command stops and names both files: replace the `*` with the start of the name you want, such as `runs/20260131-140509_*`.
 
-`exp_001_baseline` uses the synthetic data. Add `data=multimodal_v1` to both runs for your own.
+`exp_001_baseline` uses the synthetic data. For your own data, add `data=my_dataset` to both runs.
 
 Then open the report in `reports/eval/`. It holds only numbers. Write the runs into the page with `just logbook add mean-vs-trivial runs/*_exp000-trivial_* runs/*_exp001-baseline_*`, add the result and your decision, and commit the page with the report. [Names, labels and the logbook](#names-labels-and-the-logbook) explains each step.
 
@@ -289,7 +289,7 @@ If your machine says `No module named 'torch'`, a bare `uv sync` removed it. Run
 **Interrupted:** repeat the same command and add the checkpoint. The original options are in the run folder, in `.hydra/overrides.yaml`.
 
 ```bash
-uv run python scripts/train.py hardware=cuda_8gb data=multimodal_v1 page=mean-vs-trivial \
+uv run python scripts/train.py hardware=cuda_8gb data=my_dataset page=mean-vs-trivial \
   resume=runs/20260131-140509_adhoc_local_s42_1a2b3c4/checkpoint.pt
 ```
 
@@ -326,7 +326,7 @@ Rebuild the old state next to your work, without touching it:
 git worktree add ../repro 1a2b3c4     # the commit from provenance.json
 cd ../repro
 uv sync --locked --extra cuda --group dev     # or `--extra cpu`
-uv run python scripts/train.py hardware=cuda_8gb page=mean-vs-trivial data=multimodal_v1 data.root=/path/to/project/data/curated
+uv run python scripts/train.py hardware=cuda_8gb page=mean-vs-trivial data=my_dataset data.root=/path/to/project/data/curated
 ```
 
 Take the options from `.hydra/overrides.yaml` of the old run, including `page`: in the old commit, the page has a prediction and no decision yet. Leave `page` out if the old run had none. Do not run `just setup` here: it would point the commit hooks of your main folder at this copy. If git does not know the commit, its branch was squashed: `git fetch origin pull/12/head` brings it back from the pull request.
@@ -484,15 +484,15 @@ uv run python scripts/train.py hardware=cpu_smoke +data.modality_dims.audio=8
 
 ```bash
 uv run hf auth login
-uv run python scripts/sync_hf.py push multimodal_v1 --repo-id my-name/my-data --dry-run
-uv run python scripts/sync_hf.py push multimodal_v1 --repo-id my-name/my-data
+uv run python scripts/sync_hf.py push my_dataset --repo-id my-name/my-data --dry-run
+uv run python scripts/sync_hf.py push my_dataset --repo-id my-name/my-data
 ```
 
 The upload prints a revision. Everyone else pulls exactly that one. Uploads are private, so they need access to the dataset and have to log in on their machine first:
 
 ```bash
 uv run hf auth login
-uv run python scripts/sync_hf.py pull multimodal_v1 --repo-id my-name/my-data --revision 1a2b3c4
+uv run python scripts/sync_hf.py pull my_dataset --repo-id my-name/my-data --revision 1a2b3c4
 ```
 
 **Before you push:** check that the license allows sharing, which is not the same as training, and that the data identifies nobody. Uploads are private unless you change `configs/storage/hf_hub.yaml`. A file you delete from a repository stays in its history.
