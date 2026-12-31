@@ -157,10 +157,12 @@ def test_workflow_guide_matches_the_project(tmp_path: Path, answers: dict[str, b
 
     paths = re.findall(r"`([\w.-]+/[\w./-]*|[\w-]+\.(?:md|toml|lock))`", guide)
     made_later = {".hydra/overrides.yaml", "uv.lock", "deploy/model.onnx", "scripts/export_onnx.py"}
+    made_later |= {"configs/data/my_dataset.yaml"}
     assert len(paths) > 20
     assert not [p for p in paths if p not in made_later and not (project / p).exists()]
 
     choices = re.findall(r"\b(hardware|experiment|data|model|storage)=(\w+)", guide)
+    choices = [choice for choice in choices if choice != ("data", "my_dataset")]
     assert not [c for c in choices if not (project / "configs" / c[0] / f"{c[1]}.yaml").is_file()]
 
     # A pattern that finds runs has to use a label that some command in the guide creates.
@@ -179,6 +181,39 @@ def test_workflow_guide_matches_the_project(tmp_path: Path, answers: dict[str, b
     assert links <= headings
     scenarios = re.findall(r"^### (.+)", guide, re.M)
     assert all(f"[{title}](#" in guide for title in scenarios)
+
+
+def test_commands_in_documents_can_be_pasted(tmp_path: Path) -> None:
+    """Bash reads `data=<name>` as a redirection, so commands need a real example."""
+    project = render(tmp_path / "p", **FULL)
+    documents = [ROOT / "README.md", *(p for p in text_files(project) if p.suffix == ".md")]
+    blocks = [
+        (path.name, block)
+        for path in documents
+        for block in re.findall(r"```bash\n(.*?)```", path.read_text(encoding="utf-8"), re.S)
+    ]
+    assert len(blocks) > 20
+    assert not [
+        (name, line)
+        for name, block in blocks
+        for line in block.splitlines()
+        if re.search(r"(?<!<)<\w", line)
+    ]
+
+
+def test_documents_keep_your_data_apart_from_the_example(tmp_path: Path) -> None:
+    """The entry of `multimodal_v1` allows training, so your own data needs its own name."""
+    project = render(tmp_path / "p", **FULL)
+    example = re.compile(r"data=multimodal_v1|sync_hf\.py (?:push|pull) multimodal_v1")
+    documents = [path for path in text_files(project) if path.suffix == ".md"]
+    assert not [
+        (path.name, line)
+        for path in documents
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if example.search(line)
+    ]
+    guide = (project / "docs" / "workflow.md").read_text(encoding="utf-8")
+    assert "to `configs/data/my_dataset.yaml`" in guide
 
 
 def test_no_document_types_a_run_folder(tmp_path: Path) -> None:
