@@ -135,6 +135,9 @@ def label_run(folder: str, config: Mapping[str, Any]) -> RunLabels:
     tags = [name.platform if name else detect_platform(), f"data:{data_name(config)}", page]
     if name and name.dirty:
         tags.append("dirty")
+    tracking = config.get("tracking") or {}
+    if tracking.get("enabled") and tracking.get("mode") == "offline":
+        tags.append("offline")
     return RunLabels(
         name=folder,
         label=label,

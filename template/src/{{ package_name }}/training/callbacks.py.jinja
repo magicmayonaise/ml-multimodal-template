@@ -55,10 +55,15 @@ class WandbLogger:
     """Log to Weights & Biases. The default offline mode needs no account."""
 
     def __init__(
-        self, project: str, run_dir: Path, provenance: Mapping[str, Any], mode: str
+        self,
+        project: str,
+        run_dir: Path,
+        provenance: Mapping[str, Any],
+        mode: str,
+        notes: str | None = None,
     ) -> None:
-        if mode not in ("online", "offline"):
-            raise ValueError(f"tracking.mode must be online or offline, got {mode!r}")
+        if mode not in ("auto", "online", "offline"):
+            raise ValueError(f"tracking.mode must be auto, online or offline, got {mode!r}")
         labels = provenance["run"]
         origin = {key: value for key, value in provenance.items() if key not in ("run", "config")}
         self.run = wandb.init(
@@ -67,10 +72,15 @@ class WandbLogger:
             group=labels["group"],
             job_type=labels["job_type"],
             tags=list(labels["tags"]),
+            notes=notes,
             dir=str(run_dir),
             config={**provenance["config"], "provenance": origin},
             mode="online" if mode == "online" else "offline",
+            force=mode == "online",  # an error instead of a quiet switch to offline
         )
+        # Online, `init` returns when the server has registered the run, or raises.
+        if mode == "online" and (self.run.offline or self.run.disabled):
+            raise RuntimeError("Weights & Biases did not register this run, so it cannot start")
 
     def on_step(self, step: int, metrics: Mapping[str, float]) -> None:
         self.run.log(dict(metrics), step=step)
@@ -84,7 +94,13 @@ class WandbLogger:
 class MlflowLogger:
     """Log to MLflow. Set MLFLOW_TRACKING_URI to use a server instead of a local file."""
 
-    def __init__(self, project: str, run_dir: Path, provenance: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        project: str,
+        run_dir: Path,
+        provenance: Mapping[str, Any],
+        notes: str | None = None,
+    ) -> None:
         if not mlflow.is_tracking_uri_set():
             mlflow.set_tracking_uri(f"sqlite:///{(run_dir / 'mlflow.db').resolve().as_posix()}")
         mlflow.set_experiment(project)
@@ -92,7 +108,7 @@ class MlflowLogger:
         # MLflow has no groups or job types, so they are tags that you can filter by.
         tags = {name: labels[name] for name in ("group", "job_type")}
         tags["tags"] = ", ".join(labels["tags"])
-        mlflow.start_run(run_name=labels["name"], tags=tags)
+        mlflow.start_run(run_name=labels["name"], tags=tags, description=notes)
         mlflow.log_dict(dict(provenance), "provenance.json")
 
     def on_step(self, step: int, metrics: Mapping[str, float]) -> None:
@@ -104,12 +120,43 @@ class MlflowLogger:
 {%- endif %}
 
 
+{% if experiment_tracker != 'local' -%}
+def require_tracker(enabled: bool, backend: str, mode: str | None) -> None:
+    """Raise unless the tracker can record an experiment from its first step."""
+    if not enabled or backend != "{{ experiment_tracker }}":
+        raise ValueError(
+            "an experiment has to be tracked: use tracking.enabled=true and "
+            "tracking.backend={{ experiment_tracker }}. hardware=cpu_smoke turns tracking off"
+        )
+{%- if experiment_tracker == 'wandb' %}
+    if mode == "offline":
+        return
+    try:
+        # Without a login, this asks for the key in a terminal and raises everywhere else.
+        logged_in = wandb.login(force=True, verify=True, timeout=120)
+        reason = "it is switched off, for example by WANDB_MODE, or nobody typed a key"
+    except Exception as error:  # a missing key, a wrong key and no network differ in type
+        logged_in, reason = False, str(error)
+    if not logged_in:
+        raise ValueError(
+            f"Weights & Biases cannot record this experiment: {reason}\n"
+            "Log in once on this machine with `uv run wandb login`. Without internet, add "
+            "tracking.mode=offline to this run and upload it later"
+        )
+{%- endif %}
+
+
+{% endif -%}
 def build_callbacks(
-    tracking: TrackingSettings, run_dir: Path, provenance: Mapping[str, Any]
+    tracking: TrackingSettings,
+    run_dir: Path,
+    provenance: Mapping[str, Any],
+    notes: str | None = None,
 ) -> list[Callback]:
     """Create the local logger and, if enabled, the configured tracker.
 
-    The tracker gets the name and labels from `provenance`, never its own.
+    The tracker gets the name and labels from `provenance`, never its own. `notes` holds the
+    question and the prediction, so that they are stored there before the first step.
     """
     callbacks: list[Callback] = [LocalLogger(run_dir)]
     backend = tracking.backend
@@ -117,11 +164,11 @@ def build_callbacks(
         return callbacks
 {%- if experiment_tracker == 'wandb' %}
     if backend == "wandb":
-        callbacks.append(WandbLogger(tracking.project, run_dir, provenance, tracking.mode))
+        callbacks.append(WandbLogger(tracking.project, run_dir, provenance, tracking.mode, notes))
         return callbacks
 {%- elif experiment_tracker == 'mlflow' %}
     if backend == "mlflow":
-        callbacks.append(MlflowLogger(tracking.project, run_dir, provenance))
+        callbacks.append(MlflowLogger(tracking.project, run_dir, provenance, notes))
         return callbacks
 {%- endif %}
     raise ValueError(f"tracking backend {backend!r} is not part of this project")

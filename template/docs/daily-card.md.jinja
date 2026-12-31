@@ -27,7 +27,7 @@ gh pr status                       # open pull requests and their checks
 
 **Three rules that save a result**
 
-1. Commit **before** you train, and commit each report and logbook page before the next run. Without a committed question and prediction, training refuses to start.
+1. Commit **before** you train, and commit each report and logbook page before the next run. Without a committed question and prediction{% if experiment_tracker == 'wandb' %}, or without a login to Weights & Biases{% endif %}, training refuses to start.
 2. `yes` means different, not better.
 3. Never squash a branch that holds results.
 

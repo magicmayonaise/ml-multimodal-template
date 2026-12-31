@@ -8,6 +8,11 @@ python scripts/train.py hardware=mps page=<label> resume=runs/<run>/checkpoint.p
 
 `page` is the logbook page of the experiment. Its question and prediction have to be
 committed before the first run. Only a trial of up to two steps needs no page.
+{%- if experiment_tracker == 'wandb' %}
+
+An experiment starts when Weights & Biases has registered it. Log in once per machine with
+`uv run wandb login`, or add tracking.mode=offline to a run without internet.
+{%- endif %}
 
 The result goes to runs/<run>/. The name of the run is built here, from the start time, your
 label, the platform, the seed and the commit. See utils/naming.py.
@@ -24,7 +29,10 @@ from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf
 
 from {{ package_name }}.contracts import RunConfig
-from {{ package_name }}.eval.logbook import LOGBOOK, require_page
+from {{ package_name }}.eval.logbook import LOGBOOK, read_page, require_page
+{% if experiment_tracker != 'local' -%}
+from {{ package_name }}.training.callbacks import require_tracker
+{% endif -%}
 from {{ package_name }}.training.loop import run_experiment
 from {{ package_name }}.utils.naming import (
     SCRATCH,
@@ -39,20 +47,27 @@ TRIAL_STEPS = 2  # enough to see that a configuration runs, and too few for a re
 
 
 @cache
-def check_page(page: str | None, max_steps: int) -> None:
-    """Stop a run whose experiment has no question or no prediction in the logbook.
+def check_experiment(
+    page: str | None, max_steps: int, enabled: bool, backend: str, mode: str | None
+) -> str | None:
+    """Return the question and the prediction of an experiment, or None for a trial.
 
-    The other jobs of a sweep reuse the first answer, so nobody can break a sweep that is
-    running by editing the page.
+    Raise if the logbook{% if experiment_tracker != 'local' %} or the tracker{% endif %} is not ready for it. The other jobs of a sweep reuse the
+    first answer, so nobody can break a sweep that is running by editing the page.
     """
     if page is not None:
-        require_page(LOGBOOK, page, read_committed)
-    elif not (isinstance(max_steps, int) and max_steps <= TRIAL_STEPS):
+        path = require_page(LOGBOOK, page, read_committed)
+{%- if experiment_tracker != 'local' %}
+        require_tracker(enabled, backend, mode)
+{%- endif %}
+        return read_page(path).expectation
+    if not (isinstance(max_steps, int) and max_steps <= TRIAL_STEPS):
         raise ValueError(
             f"a run of more than {TRIAL_STEPS} steps needs a logbook page. Start one with "
             "`just logbook new <label>`, write the question and the prediction, commit it, "
             "and train with page=<label>"
         )
+    return None
 
 
 def build_run_name(
@@ -62,12 +77,13 @@ def build_run_name(
     job: int | None,
     page: str | None,
     max_steps: int,
+    tracking: DictConfig,
 ) -> str:
     """Name the folder of a run. configs/train.yaml calls this as ${run_name:...}.
 
     Hydra calls it before it creates the folder, so a refused run leaves nothing behind.
     """
-    check_page(page, max_steps)
+    check_experiment(page, max_steps, tracking.enabled, tracking.backend, tracking.get("mode"))
     git = git_state()
     commit = git["commit"]
     return str(
@@ -112,10 +128,21 @@ def main(cfg: DictConfig) -> None:
     # Check the whole config first, before any data, model or GPU work.
     raw = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
     config = RunConfig.model_validate(raw)
-    check_page(config.page, config.train.max_steps)  # a typed scratch folder skips the resolver
+    # A typed scratch folder skips the resolver, so check again. The answer is cached.
+    tracking = config.tracking
+    notes = check_experiment(
+        config.page, config.train.max_steps, tracking.enabled, tracking.backend, tracking.mode
+    )
+{%- if experiment_tracker == 'wandb' %}
+    if tracking.mode == "auto":
+        mode = "online" if config.page else "offline"
+        tracking = tracking.model_copy(update={"mode": mode})
+        config = config.model_copy(update={"tracking": tracking})
+{%- endif %}
     run_dir = Path(HydraConfig.get().runtime.output_dir)
     is_scratch = check_run_dir(run_dir, config.seed)
-    for key, value in run_experiment(config, run_dir, overwrite=is_scratch).items():
+    summary = run_experiment(config, run_dir, overwrite=is_scratch, notes=notes)
+    for key, value in summary.items():
         print(f"{key}: {value}")
     print(f"run_dir: {run_dir}")
 

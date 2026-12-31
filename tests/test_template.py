@@ -434,7 +434,7 @@ def test_minimal_project_works(tmp_path: Path) -> None:
     # It trains for longer than a trial, so it needs a page with a committed prediction.
     resume = f"resume={(newest / 'checkpoint.pt').relative_to(project).as_posix()}"
     profile = ("hardware=mps", "hardware.device=cpu", "hardware.batch_size=8")
-    longer = (*profile, "train.max_steps=4", "tracking.enabled=false", resume)
+    longer = (*profile, "train.max_steps=4", "tracking.mode=offline", resume)
     refused = ("uv", "run", "--no-sync", "python", "scripts/train.py", *longer)
     before = sorted((project / "runs").iterdir())
     assert "needs a logbook page" in run(project, *refused, ok=False)
@@ -456,12 +456,13 @@ def test_minimal_project_works(tmp_path: Path) -> None:
     run(project, "git", "commit", "--quiet", "--no-verify", "--message", "Predict the result")
 
     # One label is given, and the other comes from the experiment.
+    offline = ("tracking.enabled=true", "tracking.mode=offline")
     methods = {
         "exp000-trivial": ("experiment=exp_000_trivial",),
         "fusion-mean": ("experiment=exp_001_baseline", "name=fusion-mean"),
     }
     for label, choice in methods.items():
-        sweep = ("seed=1,2,3,4,5", "hardware=cpu_smoke", "page=trivial-vs-mean")
+        sweep = ("seed=1,2,3,4,5", "hardware=cpu_smoke", "page=trivial-vs-mean", *offline)
         train(project, "-m", *sweep, *choice)
         folders = sorted((project / "runs").glob(f"*_{label}_*/"))
         ends = [re.sub(r"^[\d-]+_", "", folder.name) for folder in folders]

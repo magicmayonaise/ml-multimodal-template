@@ -73,9 +73,9 @@ Each run writes a folder in `runs/`. The code builds its name, such as `20260131
 
 Continue a run, or train it for longer, with the same settings plus `resume=runs/<run>/checkpoint.pt`.
 {% if experiment_tracker == 'wandb' %}
-Weights & Biases logs offline into the same folder and needs no account. The run has the same name there, and its group holds every seed of the experiment. Upload a run with `uv run wandb sync <folder>`, or log live with `tracking.mode=online`.
+Weights & Biases records every experiment live, under the same name, with the question and the prediction as notes. Its group holds every seed. Log in once per machine with `uv run wandb login`: without a login, an experiment does not start. A trial needs no account. For one experiment without internet, add `tracking.mode=offline` and [upload it later](docs/workflow.md#weights--biases-cannot-record-the-run).
 {% elif experiment_tracker == 'mlflow' %}
-MLflow logs into `mlflow.db` in the same folder. The run has the same name there, and its group, job type and labels are tags. Set `MLFLOW_TRACKING_URI` to use a server.
+MLflow logs into `mlflow.db` in the same folder. The run has the same name there, and its group, job type and labels are tags. The question and the prediction are its description. Set `MLFLOW_TRACKING_URI` to use a server.
 {% endif %}
 ## Compare two runs
 

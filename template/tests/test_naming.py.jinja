@@ -8,17 +8,26 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+{% if experiment_tracker == 'wandb' -%}
+from types import SimpleNamespace
+{% endif -%}
 from typing import Any
 
 {% if experiment_tracker == 'mlflow' -%}
 import mlflow
 {% endif -%}
 import pytest
+{% if experiment_tracker == 'wandb' -%}
+import wandb
+{% endif -%}
 from conftest import CONFIGS, load_config
 from hypothesis import given
 from hypothesis import strategies as st
 
-from {{ package_name }}.training.callbacks import build_callbacks
+from {{ package_name }}.training.callbacks import {% if experiment_tracker == 'wandb' %}(
+    build_callbacks,
+    require_tracker,
+){% else %}build_callbacks{% endif %}
 from {{ package_name }}.training.loop import run_experiment
 from {{ package_name }}.utils.naming import (
     EXAMPLE,
@@ -105,6 +114,9 @@ def test_the_seeds_of_one_experiment_share_a_group() -> None:
     assert "page:mean-vs-gated" in labels_of("page=mean-vs-gated").tags
     assert labels_of("resume=runs/a/checkpoint.pt").job_type == "resume"
     assert "dirty" in labels_of(folder=EXAMPLE + "-dirty").tags
+    {%- if experiment_tracker == 'wandb' %}
+    assert "offline" in labels_of("tracking.enabled=true", "tracking.mode=offline").tags
+    {%- endif %}
     assert "data:multimodal_v1" in labels_of("data=multimodal_v1").tags
 
 
@@ -189,11 +201,13 @@ def test_the_tracker_gets_the_name_and_the_labels(
     config = load_config("hardware=cpu_smoke", "tracking.enabled=true")
     labels = label_run(EXAMPLE, config.model_dump(mode="json"))
     provenance = {"run": labels.model_dump(mode="json"), "config": config.model_dump(mode="json")}
-    _, logger = build_callbacks(config.tracking, tmp_path, {**provenance, "git": {"commit": "1a"}})
+    provenance["git"] = {"commit": "1a"}
+    _, logger = build_callbacks(config.tracking, tmp_path, provenance, "The prediction")
     {%- if experiment_tracker == 'wandb' %}
     run = logger.run
     assert (run.name, run.group, run.job_type) == (EXAMPLE, labels.group, "train")
     assert set(run.tags) == set(labels.tags)
+    assert run.notes == "The prediction"
     assert run.config["seed"] == 42
     assert run.config["provenance"]["git"]["commit"] == "1a"
     logger.on_end({"val_accuracy": 0.5})
@@ -202,10 +216,42 @@ def test_the_tracker_gets_the_name_and_the_labels(
     run = mlflow.last_active_run()
     assert run is not None
     assert run.info.run_name == EXAMPLE
+    assert run.data.tags["mlflow.note.content"] == "The prediction"
     assert run.data.tags["group"] == labels.group
     assert run.data.tags["job_type"] == "train"
     assert run.data.tags["tags"] == ", ".join(labels.tags)
     {%- endif %}
+
+
+{% endif -%}
+{% if experiment_tracker == 'wandb' -%}
+def test_a_run_that_was_not_registered_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config("hardware=cpu_smoke", "tracking.enabled=true", "tracking.mode=online")
+    labels = label_run(EXAMPLE, config.model_dump(mode="json"))
+    provenance = {"run": labels.model_dump(mode="json"), "config": config.model_dump(mode="json")}
+    quietly_offline = SimpleNamespace(offline=True, disabled=False)
+    monkeypatch.setattr(wandb, "init", lambda **options: quietly_offline)
+    with pytest.raises(RuntimeError, match="did not register this run"):
+        build_callbacks(config.tracking, tmp_path, provenance)
+
+
+def test_the_login_is_checked_unless_the_author_chose_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(**options: Any) -> bool:
+        raise ConnectionError("no internet")
+
+    monkeypatch.setattr(wandb, "login", refuse)
+    require_tracker(True, "wandb", "offline")
+    with pytest.raises(ValueError, match="no internet"):
+        require_tracker(True, "wandb", "auto")
+    monkeypatch.setattr(wandb, "login", lambda **options: False)
+    with pytest.raises(ValueError, match="switched off"):
+        require_tracker(True, "wandb", "online")
+    monkeypatch.setattr(wandb, "login", lambda **options: True)
+    require_tracker(True, "wandb", "auto")
 
 
 {% endif -%}

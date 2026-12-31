@@ -98,7 +98,8 @@ class TrainSettings(_Contract):
 class TrackingSettings(_Contract):
     backend: Literal["local", "wandb", "mlflow"]
     enabled: bool
-    mode: Literal["online", "offline"] = "offline"
+    # `auto` is online for an experiment and offline for a trial. Only W&B uses it.
+    mode: Literal["auto", "online", "offline"] = "auto"
     project: str
 
 
