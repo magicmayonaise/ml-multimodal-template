@@ -12,6 +12,9 @@ How to run this project from an idea to a result you can defend. Read [The every
 | | [A secret was committed](#a-secret-was-committed) | {% if include_hf_sync %}[Share data on the Hugging Face Hub](#share-data-on-the-hugging-face-hub){% endif %} |
 | | [The result is not significant](#the-result-is-not-significant) | {% if include_edge_deploy %}[Export to an edge device](#export-to-an-edge-device){% endif %} |
 | | [Training asks for a logbook page](#training-asks-for-a-logbook-page) | [Block merges while a check is red](#block-merges-while-a-check-is-red) |
+{%- if experiment_tracker == 'wandb' %}
+| | [Weights & Biases cannot record the run](#weights--biases-cannot-record-the-run) | |
+{%- endif %}
 
 The commands use `hardware=cuda_8gb`. Replace it with your profile: `mps`, `cloud_gpu`, or `cpu_smoke` for a two-step trial, which needs no `page=`.
 
@@ -51,6 +54,11 @@ start in UTC    label       platform seed commit
 - **Labels:** every run also gets a group, a job type and tags, saved in `provenance.json`{% if experiment_tracker != 'local' %} and sent to the tracker{% endif %}. The group is the label and a short code for the settings, so the seeds of one experiment share a group.
 - **Logbook:** `reports/logbook/` has one page per experiment: question, prediction, runs, result, decision. Every commit and CI check that no page has runs without a question, a result without runs, or a decision without a result.
 - **Page of a run:** `page=<label>` says which experiment a run belongs to. Training starts only if the question and the prediction of that page are committed and it has no decision yet. One page covers every run of its experiment, whatever their `name`. Only a trial of up to two steps needs no page, and `just logbook add` does not take a trial.
+{%- if experiment_tracker == 'wandb' %}
+- **Live tracking:** an experiment starts only after Weights & Biases has registered it, with its question and prediction as notes. A trial stays on your machine. [Weights & Biases cannot record the run](#weights--biases-cannot-record-the-run) covers a missing login and work without internet.
+{%- elif experiment_tracker == 'mlflow' %}
+- **Tracking:** an experiment starts only with MLflow switched on. The question and the prediction are the description of its run.
+{%- endif %}
 - **Check:** `just layout` finds runs that were renamed or moved, and pages that skip a step. `just ci` runs it too. It leaves runs from before they had names alone.
 
 One experiment, from the question to the decision:
@@ -115,6 +123,17 @@ git branch -M main            # CI runs on pushes to main and on pull requests
 gh repo create {{ project_slug }} --private --source . --push
 ```
 
+{% if experiment_tracker == 'wandb' -%}
+Log in to Weights & Biases, once per machine. The command asks for an API key and stores it in your home folder, outside the project. Then send a two-step trial, to see that a run arrives:
+
+```bash
+uv run wandb login
+uv run python scripts/train.py hardware=cpu_smoke tracking.enabled=true tracking.mode=online
+```
+
+Open the link that the second command prints. On Kaggle or Colab, nobody can type a key: save it there as a secret, and set it as the environment variable `WANDB_API_KEY`.
+
+{% endif -%}
 Then make a first small change through the whole loop:
 
 ```bash
@@ -383,10 +402,43 @@ Write the logbook page either way, and commit it. A clear negative result saves 
 | `write the question` or `write the prediction` | That section is still empty | Write it, then commit the page |
 | `commit the question and the prediction` | They are not in the last commit, or changed since | Commit the page, then train |
 | `already has a decision` | The experiment is over | Start a page for the next question |
+{%- if experiment_tracker != 'local' %}
+| `has to be tracked` | Tracking is switched off, by an option or by `hardware=cpu_smoke` | Take that option out, or leave `page` out for a trial |
+{%- endif %}
+{%- if experiment_tracker == 'wandb' %}
+| `cannot record this experiment` | Nobody is logged in here, or there is no internet | [Weights & Biases cannot record the run](#weights--biases-cannot-record-the-run) |
+{%- endif %}
 
 A coding agent that gets one of these messages has to ask you for the question and the prediction. It may not write them for you.
 
 **Common mistake:** changing a prediction after the first result, and committing it. Training cannot see that, but `git log -p` on the page can. Write what surprised you under Result instead.
+{%- if experiment_tracker == 'wandb' %}
+
+### Weights & Biases cannot record the run
+
+**Situation:** training stops with `Weights & Biases cannot record this experiment`, or you have no internet.
+
+| The message also says | Fix |
+| --- | --- |
+| `No API key configured` | `uv run wandb login`, once on this machine |
+| Something about the key or the login | `uv run wandb login --relogin`, with a new key |
+| `it is switched off` | Remove `WANDB_MODE` from your environment: `unset WANDB_MODE` |
+| Something about the network or the server | Try again later, or record this one experiment offline |
+
+To record one experiment offline, add `tracking.mode=offline` to its command. The run gets the tag `offline`, and the logbook says `recorded offline`. Upload it as soon as you can:
+
+```bash
+uv run wandb sync runs/*_fusion-mean_*/wandb/offline-run-*
+```
+
+If the connection drops after the start, training goes on, and Weights & Biases sends the rest when it is back. If it never came back, give the `wandb/run-*` folder of the run to `uv run wandb sync`.
+
+**Done when:** the run is on the Weights & Biases site under the same name as its folder in `runs/`.
+
+> **Warning:** the question, the prediction, the settings and the scores of every experiment go to your Weights & Biases account. Check who can see the project there before you work with confidential data.
+
+**Common mistake:** setting `mode: offline` in `configs/train.yaml` to get past the message. Then every experiment is offline, and nobody notices which ones were never uploaded.
+{%- endif %}
 
 ## Teamwork and upkeep
 
@@ -399,7 +451,7 @@ just ci
 
 1. Read the issue first, then the tests, then the code.
 2. Go through `REVIEW.md`. Spend most of the time on `group_id`, splits and claims, because CI cannot judge those.
-3. For a result, read its page in `reports/logbook/` and the Runs table of the report: no uncommitted changes, the same data on both sides, and no `trained for` another page that you cannot explain. `git log -p` on the page shows whether the prediction changed after the first run.
+3. For a result, read its page in `reports/logbook/` and the Runs table of the report: no uncommitted changes, the same data on both sides, and no `trained for` another page{% if experiment_tracker == 'wandb' %} or `recorded offline`{% endif %} that you cannot explain. `git log -p` on the page shows whether the prediction changed after the first run.
 4. Say which comments have to be fixed and which are only ideas.
 
 **Done when:** you could explain the change to someone else.
@@ -551,6 +603,9 @@ Commit the result, including `.copier-answers.yml` and `uv.lock`, as its own pul
 - [ ] The question, the metric and the prediction are on a logbook page, the page is committed, and every run gets its `page=`
 - [ ] `just ci` is green, and `git status` is clean
 - [ ] Both sides of the comparison differ in one thing
+{%- if experiment_tracker == 'wandb' %}
+- [ ] No earlier run on Weights & Biases already answers the question
+{%- endif %}
 
 **Before a pull request**
 

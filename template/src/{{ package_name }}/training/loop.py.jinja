@@ -185,8 +185,13 @@ def predict(
     return records
 
 
-def run_experiment(cfg: RunConfig, run_dir: Path, *, overwrite: bool = False) -> dict[str, Any]:
-    """Train and evaluate one configuration, and write every artifact to `run_dir`."""
+def run_experiment(
+    cfg: RunConfig, run_dir: Path, *, overwrite: bool = False, notes: str | None = None
+) -> dict[str, Any]:
+    """Train and evaluate one configuration, and write every artifact to `run_dir`.
+
+    The tracker gets `notes`, and has registered the run before the first step.
+    """
     if (run_dir / "provenance.json").exists() and not overwrite:
         raise FileExistsError(f"{run_dir} already holds a run. Start a new one instead")
     data, hardware = cfg.data, cfg.hardware
@@ -203,7 +208,7 @@ def run_experiment(cfg: RunConfig, run_dir: Path, *, overwrite: bool = False) ->
     val_set = build_dataset(data, "val", registry)
     model = build_model(cfg)
     resume = Path(cfg.resume) if cfg.resume else None
-    callbacks = build_callbacks(cfg.tracking, run_dir, provenance)
+    callbacks = build_callbacks(cfg.tracking, run_dir, provenance, notes)
 
     train_loader = build_loader(
         train_set,

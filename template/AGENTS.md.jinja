@@ -42,6 +42,13 @@ Run `just test-gpu` as well if you change the training loop and a GPU is availab
 - **Runs:** the code names every run. Add your own words with `name=<label>`. Never set `hydra.run.dir` or `hydra.sweep.dir`, and never rename or move a folder in `runs/`.
 - **Logbook:** start a page with `just logbook new <label>` before the first run of an experiment, commit it with a question and a prediction, and pass `page=<label>` to every run. Training refuses to start otherwise. Do not invent a question, a prediction or a decision for its author: ask.
 - **No way around the logbook:** a run without a page is a trial of up to two steps, never a result. Do not raise that limit, call `run_experiment` from your own script, borrow the page of another experiment, change a prediction after the first run, or commit with `--no-verify`.
+{%- if experiment_tracker == 'wandb' %}
+- **Before an experiment:** look on Weights & Biases for earlier runs that answer the same question, with its MCP server if you have it, and tell the author what you find. The notes of a run hold its question and prediction.
+- **After the start:** confirm on Weights & Biases that the run arrived, under the same name as its folder in `runs/`. Report it if it did not.
+- **Tracking:** an experiment starts only after Weights & Biases has registered it. Never switch tracking off, and never set `WANDB_MODE`. Use `tracking.mode=offline` only for a run whose author asked for it, and upload it with `uv run wandb sync`. If the login is missing, ask the author to run `uv run wandb login`. Never ask for the API key, print it or write it down.
+{%- elif experiment_tracker == 'mlflow' %}
+- **Tracking:** before an experiment, look in MLflow for earlier runs that answer the same question, and tell the author what you find. Never switch tracking off for an experiment.
+{%- endif %}
 - **Checks:** fix the code when a check fails. Do not loosen a test or add an ignore without asking.
 - **Determinism:** seed through `seed_everything`, and pass a `torch.Generator` to any new random operation.
 - **Missing modalities:** every encoder takes a mask and returns zeros where it is False. Test new encoders with a modality fully masked.

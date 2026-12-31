@@ -26,6 +26,7 @@ just ci          # check, test, and train two small models
 - A trivial baseline, and one command that trains it and the model and compares them.
 - One name for every run, built by the code: the folder, the tracker, the reports and the logbook all use it. Weights & Biases or MLflow also get a group per experiment, a job type and tags.
 - A logbook with one page per experiment, from the question to the decision. Training refuses to start without a committed question and prediction, and every commit and CI check that no page skips a step.
+- Live tracking: with Weights & Biases, an experiment starts only after the server has registered it, with its question and prediction. Two-step trials, tests and CI need no account.
 - Bit-exact reproducibility tests on the CPU, exact resume from a checkpoint, and a `provenance.json` for every run.
 - Configuration that is validated before a run starts, so a misspelled option is an error.
 - Ruff, ty, import-linter, pre-commit, gitleaks, property-based tests and an overfit-one-batch test.
@@ -36,7 +37,7 @@ just ci          # check, test, and train two small models
 | --- | --- | --- |
 | `python_version` | `3.12` | Minimum Python: 3.11, 3.12 or 3.13 |
 | `license` | `MIT` | MIT or Apache-2.0 |
-| `experiment_tracker` | `wandb` | `local`, `wandb` (offline by default) or `mlflow` |
+| `experiment_tracker` | `wandb` | `local`, `wandb` (live, needs an account) or `mlflow` |
 | `include_curator` | no | Adds `curation/`, a separate project for NVIDIA NeMo Curator |
 | `include_edge_deploy` | no | Adds `deploy/` and tested ONNX export |
 | `include_hf_sync` | yes | Adds data sync with the Hugging Face Hub |
@@ -175,6 +176,8 @@ A misspelled name in a config file is an error too, because the classes accept n
 > **From a version with `runs/<date>/<time>/`:** the code now names every run. Replace `hydra.run.dir=runs/x` and `hydra.sweep.dir=runs/sweeps/x` in your own scripts with `name=x`. A label takes lowercase letters, digits and single hyphens. Old run folders keep working with `just predict` and `just evaluate`, and `just layout` leaves them alone. `just logbook add` needs a named run. Reports no longer have an Interpretation section: write it in the logbook.
 
 > **From a version without `page=`:** a run of more than two steps now needs a logbook page. Add `page=<label>` to your own training commands and scripts, and commit the question and the prediction of that page first. Pages, runs and reports you already have keep working. If you changed the `hydra` section of `configs/train.yaml`, take the new `run_name` lines. The next commit checks every page, so fix the ones that `just logbook check` names.
+
+> **From a version that logged to Weights & Biases offline:** an experiment now goes there live, with its question and prediction. Run `uv run wandb login` once per machine. If your data or results may not leave the machine, keep `mode: offline` in `configs/train.yaml`. Runs you already have stay offline until you upload them with `uv run wandb sync`. If you changed the `hydra` section of `configs/train.yaml`, take the new `run_name` lines.
 
 > Switching an option off deletes its files, including your edits to them.
 

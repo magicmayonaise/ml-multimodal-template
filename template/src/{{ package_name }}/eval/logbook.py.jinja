@@ -67,6 +67,11 @@ class Page(BaseModel):
         return self
 
     @property
+    def expectation(self) -> str:
+        """The question and the prediction, as the tracker shows them next to the run."""
+        return f"**Question:** {self.question}\n\n**Prediction:** {self.prediction}"
+
+    @property
     def next_step(self) -> str:
         """Say what is missing, or `done`."""
         steps = {
@@ -220,8 +225,11 @@ def _row(run_dir: Path, label: str) -> str:
         for name, value in values.items()
         if name.startswith("val_") and isinstance(value, float)
     ]
-    # A reused baseline is fine, but the reader has to see that its prediction was another one.
-    origin = "" if page == label else f" (trained for {page})"
+    # Both are fine, but the reader has to see that a reused baseline had another prediction,
+    # and that nobody could watch an offline run.
+    notes = [] if page == label else [f"trained for {page}"]
+    notes += ["recorded offline"] if "offline" in labels.get("tags", ()) else []
+    origin = f" ({', '.join(notes)})" if notes else ""
     cells = (
         f"`{labels['name']}`",
         labels["group"],

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -27,6 +28,13 @@ pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[1]
 TODAY = datetime(2026, 1, 31, tzinfo=UTC)
 SECOND = EXAMPLE.replace("_s42_", "_s43_")
+{%- if experiment_tracker == 'wandb' %}
+TRACKED = ("tracking.enabled=true", "tracking.mode=offline")
+{%- elif experiment_tracker == 'mlflow' %}
+TRACKED = ("tracking.enabled=true",)
+{%- else %}
+TRACKED = ()
+{%- endif %}
 
 
 def fill(page: Path, *sections: str) -> None:
@@ -42,9 +50,20 @@ def train(folder: Path, page: str = "mean-vs-gated") -> Path:
     return folder
 
 
-def script(folder: Path, name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
-    command = [sys.executable, str(ROOT / "scripts" / name), *arguments]
-    return subprocess.run(command, cwd=folder, capture_output=True, text=True, encoding="utf-8")
+def script(
+    folder: Path, name: str, *arguments: str, **variables: str
+) -> subprocess.CompletedProcess[str]:
+    """Run a script as someone without a terminal and without a login to a tracker."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("WANDB_")}
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / name), *arguments],
+        cwd=folder,
+        env=env | variables,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
 
 
 def commit(folder: Path) -> None:
@@ -168,6 +187,12 @@ def test_an_experiment_starts_with_a_committed_prediction(
     assert "needs these sections" in refusal()
 
 
+def start_experiment(folder: Path) -> None:
+    """Commit a page with a question and a prediction, so that `page=mean` may train."""
+    fill(new_page(folder / "reports" / "logbook", "mean", TODAY), "Question", "Prediction")
+    commit(folder)
+
+
 def test_training_asks_for_the_page(tmp_path: Path) -> None:
     longer = ("hardware=cpu_smoke", "train.max_steps=3")
     # The folder of `just smoke` is no way around the page.
@@ -175,14 +200,76 @@ def test_training_asks_for_the_page(tmp_path: Path) -> None:
     assert scratch.returncode != 0 and "needs a logbook page" in scratch.stderr
     assert not (tmp_path / "runs" / "smoke" / "a" / "provenance.json").exists()
 
-    page = new_page(tmp_path / "reports" / "logbook", "mean", TODAY)
-    fill(page, "Question", "Prediction")
-    commit(tmp_path)
-    done = script(tmp_path, "train.py", *longer, "page=mean", "name=mean")
+    start_experiment(tmp_path)
+    done = script(tmp_path, "train.py", *longer, *TRACKED, "page=mean", "name=mean")
     assert "steps: 3" in done.stdout, done.stderr
     assert "Added 1 run(s)" in script(tmp_path, "logbook.py", "add", "mean", "runs/*_mean_*").stdout
 
 
+{% if experiment_tracker != 'local' -%}
+def test_an_experiment_is_always_tracked(tmp_path: Path) -> None:
+    start_experiment(tmp_path)
+    experiment = ("hardware=cpu_smoke", "page=mean")
+    for off in ((), ("tracking.enabled=true", "tracking.backend=local")):
+        refused = script(tmp_path, "train.py", *experiment, *off)
+        assert refused.returncode != 0
+        assert "has to be tracked" in refused.stderr
+    assert not (tmp_path / "runs").exists()
+
+
+{% endif -%}
+{% if experiment_tracker == 'wandb' -%}
+def test_an_experiment_needs_a_login(tmp_path: Path) -> None:
+    project, home = tmp_path / "project", tmp_path / "home"
+    home.mkdir()
+    start_experiment(project)
+    nobody = {
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "NETRC": str(home / "netrc"),
+        "WANDB_CONFIG_DIR": str(home / "config"),
+    }
+    experiment = ("hardware=cpu_smoke", "page=mean", "tracking.enabled=true")
+    refused = script(project, "train.py", *experiment, **nobody)
+    assert refused.returncode != 0
+    assert "uv run wandb login" in refused.stderr
+    switched_off = script(project, "train.py", *experiment, **nobody, WANDB_MODE="disabled")
+    assert "it is switched off" in switched_off.stderr
+    assert not (project / "runs").exists()  # refused before anything was written
+
+    done = script(project, "train.py", *experiment, "tracking.mode=offline", **nobody)
+    assert "steps: 2" in done.stdout, done.stderr
+    assert "Added 1 run(s)" in script(project, "logbook.py", "add", "mean", "runs/*").stdout
+    page = find_page(project / "reports" / "logbook", "mean")
+    assert page is not None
+    assert "(recorded offline)" in page.read_text(encoding="utf-8")
+
+
+def test_an_experiment_is_registered_before_its_first_step(tmp_path: Path) -> None:
+    """A stand-in for Weights & Biases says yes to the login, and then cannot register the run."""
+    project, fake = tmp_path / "project", tmp_path / "fake"
+    fake.mkdir()
+    (fake / "wandb.py").write_text(
+        "def login(**options):\n    return True\n\n\n"
+        "def init(**options):\n"
+        "    raise SystemExit(f\"asked for {options['mode']}: {options['notes']}\")\n",
+        encoding="utf-8",
+    )
+    start_experiment(project)
+    longer = ("hardware=cpu_smoke", "train.max_steps=3", "tracking.enabled=true")
+    stopped = script(project, "train.py", *longer, "page=mean", PYTHONPATH=str(fake))
+    assert "asked for online: **Question:** Mean fusion is enough." in stopped.stderr
+    assert "**Prediction:** Mean fusion is enough." in stopped.stderr
+    (run,) = (project / "runs").iterdir()
+    assert not (run / "metrics.jsonl").exists()
+
+    trial = script(
+        project, "train.py", "hardware=cpu_smoke", "tracking.enabled=true", PYTHONPATH=str(fake)
+    )
+    assert "asked for offline: None" in trial.stderr
+
+
+{% endif -%}
 def test_the_scripts(tmp_path: Path) -> None:
     assert "No pages yet" in script(tmp_path, "logbook.py").stdout
     assert script(tmp_path, "logbook.py", "new", "mean-vs-gated").returncode == 0

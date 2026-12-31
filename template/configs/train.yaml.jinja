@@ -30,8 +30,10 @@ tracking:
   backend: {{ experiment_tracker }}
   enabled: true
 {%- if experiment_tracker == 'wandb' %}
-  # offline needs no account. Upload later with `wandb sync`, or set mode=online.
-  mode: offline
+  # auto records an experiment live, which needs `uv run wandb login` once per machine, and
+  # a trial only on this machine. For one experiment without internet, use mode=offline and
+  # upload it later with `uv run wandb sync`.
+  mode: auto
 {%- endif %}
   project: {{ project_slug }}
 
@@ -40,7 +42,7 @@ hydra:
     chdir: false
   # scripts/train.py builds the folder's name and refuses one that you type.
   run:
-    dir: runs/${run_name:${name},${hydra:runtime.choices.experiment},${seed},null,${page},${train.max_steps}}
+    dir: runs/${run_name:${name},${hydra:runtime.choices.experiment},${seed},null,${page},${train.max_steps},${tracking}}
   sweep:
     dir: runs
-    subdir: ${run_name:${name},${hydra:runtime.choices.experiment},${seed},${hydra:job.num},${page},${train.max_steps}}
+    subdir: ${run_name:${name},${hydra:runtime.choices.experiment},${seed},${hydra:job.num},${page},${train.max_steps},${tracking}}
